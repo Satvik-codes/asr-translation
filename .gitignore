@@ -24,3 +24,7 @@ speaker_samples/
 backend-nest/.env
 backend-nest/node_modules/
 backend-nest/dist/
+
+# The NestJS port lives in its own repo (asr-nest); it is only here as a
+# working copy and must never be committed to this one.
+backend-nest/
