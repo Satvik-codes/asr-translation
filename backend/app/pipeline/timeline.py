@@ -41,6 +41,7 @@ class FitPlan:
     tempo: float           # atempo factor to apply (1.0 = untouched)
     target: float          # seconds the fitted clip should occupy
     truncated: float       # seconds of speech lost because even max tempo didn't fit
+    fill: float = 0.0      # seconds of silence to spread through the line's pauses
 
 
 def compute_slots(segments: list[Segment], total_duration: float) -> list[Slot]:
@@ -104,11 +105,22 @@ def plan_fit(
         return FitPlan(tempo=tempo, target=target, truncated=max(0.0, clip_seconds / tempo - played))
 
     if clip_seconds <= preferred:
-        # Shorter than the original line. Stretch gently so the dub does not
-        # finish conspicuously early, then let padding cover the rest - slowing
-        # speech to a crawl sounds worse than a beat of silence.
+        # Shorter than the original line - the common case translating a verbose
+        # language into a terser one.
+        #
+        # Slowing alone cannot close a large gap: past roughly 0.8x speech turns
+        # to sludge, so the factor is clamped. Whatever the clamp leaves over is
+        # reported as `fill` and spread through the line's own pauses during
+        # assembly, rather than dumped after the last word - which is what made
+        # the dub stop dead while the original speaker was still talking.
         tempo = max(clip_seconds / preferred, min_tempo_down)
-        return FitPlan(tempo=tempo, target=preferred, truncated=0.0)
+        stretched = clip_seconds / tempo
+        return FitPlan(
+            tempo=tempo,
+            target=preferred,
+            truncated=0.0,
+            fill=max(0.0, preferred - stretched),
+        )
 
     # Longer than the original line.
     needed = clip_seconds / preferred

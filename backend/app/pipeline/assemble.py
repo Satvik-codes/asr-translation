@@ -25,6 +25,13 @@ SILENCE_WINDOW_MS = 10.0
 
 OVER_SPEED_FLAG = 1.25
 
+# Filling a short line: silence is added inside the line's own pauses rather
+# than after its last word. A pause has to be at least this long to count as a
+# real breath worth widening, and no single one is stretched past the cap or it
+# reads as a dropout.
+MIN_PAUSE_MS = 70.0
+MAX_PAUSE_INSERT_MS = 900.0
+
 
 def _to_mono(data: np.ndarray) -> np.ndarray:
     return data.mean(axis=1) if data.ndim > 1 else data
@@ -72,6 +79,81 @@ def _edge_fade(clip: np.ndarray, rate: int) -> np.ndarray:
     return clip
 
 
+def _internal_pauses(clip: np.ndarray, rate: int) -> list[tuple[int, int]]:
+    """Silent runs inside the clip - the breaths between phrases.
+
+    Runs touching either edge are excluded: the clip has already been de-padded,
+    so an edge run is not a pause the speaker took.
+    """
+    window = max(1, int(rate * SILENCE_WINDOW_MS / 1000))
+    usable = (clip.size // window) * window
+    if usable < window * 3:
+        return []
+
+    frames = clip[:usable].reshape(-1, window)
+    rms = np.sqrt(np.mean(frames.astype(np.float64) ** 2, axis=1))
+    peak = float(rms.max()) if rms.size else 0.0
+    if peak <= 0:
+        return []
+
+    quiet = rms <= peak * (10.0 ** (SILENCE_FLOOR_DB / 20.0))
+    minimum = max(1, int(MIN_PAUSE_MS / SILENCE_WINDOW_MS))
+
+    runs: list[tuple[int, int]] = []
+    start = None
+    for index, is_quiet in enumerate(quiet):
+        if is_quiet and start is None:
+            start = index
+        elif not is_quiet and start is not None:
+            if index - start >= minimum and start > 0:
+                runs.append((start * window, index * window))
+            start = None
+    # A trailing run is ignored on purpose - it is the end of the line.
+    return runs
+
+
+def _fill_pauses(clip: np.ndarray, rate: int, target_samples: int) -> np.ndarray:
+    """Stretch a short line to its target by widening the pauses inside it.
+
+    A dub that is simply padded at the end stops talking while the original
+    speaker is still going, which is what this exists to prevent. Widening the
+    speaker's own pauses instead keeps the line running to the end of its slot
+    and sounds like someone taking their time rather than someone stopping.
+    """
+    deficit = target_samples - clip.size
+    if deficit <= 0:
+        return clip
+
+    pauses = _internal_pauses(clip, rate)
+    if not pauses:
+        return np.concatenate([clip, np.zeros(deficit, dtype=np.float32)])
+
+    total = sum(end - start for start, end in pauses)
+    cap = int(MAX_PAUSE_INSERT_MS / 1000 * rate)
+
+    pieces: list[np.ndarray] = []
+    cursor = 0
+    remaining = deficit
+
+    for start, end in pauses:
+        # Longer pauses absorb proportionally more, so the rhythm is preserved.
+        share = int(deficit * ((end - start) / total)) if total else 0
+        share = max(0, min(share, cap, remaining))
+        pieces.append(clip[cursor:end])
+        if share:
+            pieces.append(np.zeros(share, dtype=np.float32))
+            remaining -= share
+        cursor = end
+
+    pieces.append(clip[cursor:])
+    filled = np.concatenate(pieces)
+
+    # Anything the caps refused still has to go somewhere.
+    if remaining > 0:
+        filled = np.concatenate([filled, np.zeros(remaining, dtype=np.float32)])
+    return filled
+
+
 def _exact_length(clip: np.ndarray, samples: int) -> np.ndarray:
     """Force a clip to an exact sample count - pad with silence or cut."""
     if samples <= 0:
@@ -115,6 +197,11 @@ def _fit_clip(
     target_samples = int(round(plan.target * SAMPLE_RATE))
     hard_samples = int(round(slot.hard * SAMPLE_RATE))
     bounded = min(target_samples, hard_samples)
+
+    # Short line: widen its pauses so it runs to the end of the slot instead of
+    # finishing early and leaving the original speaker talking over silence.
+    if plan.fill > 0.01 and clip.size < bounded:
+        clip = _fill_pauses(clip, SAMPLE_RATE, bounded)
 
     lost = plan.truncated + max(0.0, (clip.size - bounded) / SAMPLE_RATE) if clip.size > bounded else plan.truncated
 

@@ -107,10 +107,20 @@ line is then fitted to the window its speaker actually occupied:
 3. **Voice speed** at synthesis (capped 1.15×) — asking the voice to speak faster
    sounds better than stretching finished audio.
 4. **ffmpeg atempo** in *both* directions — up to 1.6× for a line that runs long,
-   down to 0.78× for one that would otherwise finish early and leave a hole. Past
-   that limit it pads instead, which reproduces the pause the original had there.
-   The clip is then forced to an exact sample count so error cannot accumulate.
-5. A **hard boundary** at the next speaker's first sample. Nothing may cross it.
+   down to 0.78× for one that would otherwise finish early.
+5. **Pause widening** for whatever slowing alone cannot close. Translating a
+   verbose language into a terser one leaves the dub short, and padding the end
+   makes it stop dead while the original speaker is still talking. Instead the
+   leftover time is spread across the line's *own* pauses, weighted by their
+   length so the rhythm survives, capped at 900 ms each so no gap reads as a
+   dropout. A 6 s turn whose dub renders in 2.5 s used to stop at 3.0 s; it now
+   runs the full 6.0 s. The clip is then forced to an exact sample count so error
+   cannot accumulate.
+6. A **hard boundary** at the next speaker's first sample. Nothing may cross it.
+
+A line that comes back under 70% of its character budget is sent back to the
+translator once for a fuller rendering, because no amount of stretching can
+honestly fill a slot the translation has too few words for.
 
 **Interruptions.** A segment's boundary is the start of the next segment *whoever
 is speaking*. If a woman cuts a man off four seconds into his sentence, his dub is

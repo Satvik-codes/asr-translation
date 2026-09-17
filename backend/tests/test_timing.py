@@ -355,3 +355,82 @@ def test_editing_one_line_rerecords_only_that_line(tmp_path, monkeypatch):
     tts.synthesize_all("job", segments, speakers, 6.0, "model")
 
     assert rendered == [1]
+
+
+# --- short lines must still fill the original speaker's window --------------
+
+
+def phrases(*, phrase: float, gap: float, count: int, freq: float = 220.0) -> np.ndarray:
+    """Speech-shaped clip: bursts of tone separated by real pauses."""
+    parts = []
+    for i in range(count):
+        if i:
+            parts.append(np.zeros(int(SAMPLE_RATE * gap), dtype=np.float32))
+        parts.append(tone(phrase, freq=freq))
+    return np.concatenate(parts)
+
+
+def test_plan_reports_fill_when_slowing_alone_cannot_reach_the_end():
+    """The English is far shorter than the Tamil: report the leftover gap."""
+    slot = Slot(start=0.0, preferred_end=10.0, hard_end=12.0)
+    plan = plan_fit(4.0, slot, MAX_UP, MIN_DOWN)
+
+    assert plan.tempo == pytest.approx(MIN_DOWN)       # slowed as far as sensible
+    assert plan.target == pytest.approx(10.0)
+    # 4s at 0.85 is ~4.7s, so ~5.3s still has to come from somewhere.
+    assert plan.fill == pytest.approx(10.0 - 4.0 / MIN_DOWN, abs=0.05)
+
+
+def test_no_fill_reported_when_slowing_already_reaches_the_end():
+    slot = Slot(start=0.0, preferred_end=4.0, hard_end=8.0)
+    plan = plan_fit(3.8, slot, MAX_UP, MIN_DOWN)
+    assert plan.fill == pytest.approx(0.0, abs=0.01)
+
+
+def test_fill_widens_the_pauses_not_the_tail():
+    """The added silence must land between phrases, not after the last word."""
+    clip = phrases(phrase=0.5, gap=0.15, count=4)   # ~2.45s
+    target = int(SAMPLE_RATE * 4.0)
+
+    filled = assemble._fill_pauses(clip, SAMPLE_RATE, target)
+
+    assert filled.size >= target - 10
+    # The final phrase should now end near the end of the slot, not early.
+    end = last_sound(filled)
+    assert end is not None
+    assert end > target * 0.9, "speech still stops well before the slot ends"
+
+
+def test_fill_falls_back_to_the_tail_when_there_are_no_pauses():
+    clip = tone(1.0)  # one continuous burst, nowhere to insert
+    target = int(SAMPLE_RATE * 2.0)
+
+    filled = assemble._fill_pauses(clip, SAMPLE_RATE, target)
+    assert filled.size == target
+
+
+def test_internal_pauses_ignores_the_trailing_silence():
+    clip = np.concatenate([tone(0.5), np.zeros(int(SAMPLE_RATE * 0.5), dtype=np.float32)])
+    # The gap at the end is the end of the line, not a breath to widen.
+    assert assemble._internal_pauses(clip, SAMPLE_RATE) == []
+
+
+def test_short_dub_runs_to_the_end_of_the_speakers_turn(clips):
+    """End to end: a 2.5s dub in a 6s turn must not stop at 3s."""
+    segments = [
+        Segment(id=0, start=0.0, end=6.0, speaker="a", text="x", translated="x"),
+        Segment(id=1, start=8.0, end=9.0, speaker="b", text="y", translated=""),
+    ]
+    sf.write(str(clips / "seg_0.wav"), phrases(phrase=0.5, gap=0.15, count=4), SAMPLE_RATE)
+
+    assemble.assemble("job", segments, 10.0, clips / "dub.wav")
+    track, _ = sf.read(str(clips / "dub.wav"), dtype="float32")
+
+    end = last_sound(track)
+    assert end is not None
+    # Previously this landed near 3s and left three seconds of dead air.
+    assert end > int(SAMPLE_RATE * 5.0), (
+        f"dub ends at {end / SAMPLE_RATE:.2f}s but the speaker talks to 6.0s"
+    )
+    # And it still must not cross into the next speaker.
+    assert end < int(SAMPLE_RATE * 6.05)

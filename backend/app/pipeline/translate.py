@@ -10,6 +10,12 @@ LANGUAGE_NAMES = {"hi": "Hindi", "en": "English"}
 BATCH_SIZE = 10
 CONTEXT_SIZE = 2          # preceding segments sent for context, not re-translated
 OVERRUN_RATIO = 1.35      # past this the segment gets one shortening retry
+UNDERRUN_RATIO = 0.70     # below this it gets one lengthening retry
+
+# A line far under its budget is the root cause of a dub that stops early:
+# no amount of slowing or pause-widening can honestly fill a slot the
+# translation simply has too few words for. Fixing it here is better than
+# stretching thin audio later.
 
 # Rough delivery rate of the TTS voices, used to turn a time slot into a
 # character budget. Devanagari packs more sound per character than Latin.
@@ -30,7 +36,8 @@ SYSTEM_PROMPT = """You translate live news broadcasts for dubbing.
 Rules:
 - Translate from {source} into {target}. Output natural spoken {target}, the way a news anchor would say it, not literal written translation.
 - Keep every proper noun intact: politicians, parties, places, organisations. Use the spelling that {target} news outlets use.
-- The translation is read aloud over the original video, so each line MUST fit its time slot. Every segment gives a `budget` in characters. Stay at or under it. Cut filler words and honorifics before you exceed the budget.
+- The translation is read aloud over the original video, so each line must FILL its time slot without overflowing it. Every segment gives a `budget` in characters. Aim close to that budget - roughly 85-100% of it.
+- Too short is as wrong as too long. If a literal translation would come out far under budget, render it the fuller way a news anchor would actually say it: keep the natural connectives and qualifiers rather than clipping to a headline. Never pad with invented facts.
 - Preserve the speaker's tone: a question stays a question, an interruption stays clipped.
 - Never merge or split segments. Return exactly one translation per requested id.
 - If a segment is already in {target}, return it cleaned up rather than re-translating.
@@ -132,6 +139,62 @@ def translate_segments(
             seg.translated = by_id.get(seg.id, seg.translated or "")
 
         # One retry for anything that came back far too long to fit its slot.
+        budgets = {s.id: char_budget(s.duration, target_language) for s in batch}
+        shortfalls = [
+            s
+            for s in batch
+            if s.translated and len(s.translated) < budgets[s.id] * UNDERRUN_RATIO
+        ]
+        if shortfalls:
+            try:
+                fuller = _call(
+                    client,
+                    model,
+                    [
+                        {"role": "system", "content": system},
+                        {
+                            "role": "user",
+                            "content": json.dumps(
+                                {
+                                    "instruction": (
+                                        "These translations are too short for the time "
+                                        "the speaker takes, so the dub would finish early "
+                                        "and leave them talking over silence. Re-render each "
+                                        "one closer to its budget, in the fuller phrasing a "
+                                        "news anchor would use. Keep the meaning and every "
+                                        "proper noun. Do not invent facts or add new claims."
+                                    ),
+                                    "segments": [
+                                        {
+                                            "id": s.id,
+                                            "budget": budgets[s.id],
+                                            "seconds": round(s.duration, 2),
+                                            "current": s.translated,
+                                            "original": s.text,
+                                        }
+                                        for s in shortfalls
+                                    ],
+                                },
+                                ensure_ascii=False,
+                            ),
+                        },
+                    ],
+                    usage,
+                )
+                expanded = {
+                    int(t["id"]): (t.get("text") or "").strip()
+                    for t in fuller.get("translations", [])
+                }
+                for seg in shortfalls:
+                    candidate = expanded.get(seg.id)
+                    # Only take it if it is actually fuller - the model sometimes
+                    # returns the same line back.
+                    if candidate and len(candidate) > len(seg.translated or ""):
+                        seg.translated = candidate
+            except TranslationError:
+                # Not fatal: assembly widens the line's pauses instead.
+                pass
+
         overruns = [
             s
             for s in batch
