@@ -298,7 +298,7 @@ def test_changing_one_speakers_voice_rerecords_only_their_lines(tmp_path, monkey
 
     rendered: list[int] = []
 
-    def fake_synthesize(text, voice_id, model, speed, dest):
+    def fake_synthesize(text, voice_id, model, speed, dest, client=None):
         # Record which segment was actually sent to the API.
         rendered.append(int(dest.stem.split("_")[1]))
         sf.write(str(dest), tone(1.0), SAMPLE_RATE)
@@ -335,7 +335,7 @@ def test_editing_one_line_rerecords_only_that_line(tmp_path, monkeypatch):
 
     rendered: list[int] = []
 
-    def fake_synthesize(text, voice_id, model, speed, dest):
+    def fake_synthesize(text, voice_id, model, speed, dest, client=None):
         rendered.append(int(dest.stem.split("_")[1]))
         sf.write(str(dest), tone(1.0), SAMPLE_RATE)
         return 1.0
@@ -434,3 +434,64 @@ def test_short_dub_runs_to_the_end_of_the_speakers_turn(clips):
     )
     # And it still must not cross into the next speaker.
     assert end < int(SAMPLE_RATE * 6.05)
+
+
+def test_unchanged_segments_are_not_re_rendered_at_all(tmp_path, monkeypatch):
+    """A re-dub must not re-send lines whose text and voice are identical.
+
+    This is what keeps changing one speaker cheap and quick; without it every
+    re-dub re-rendered the whole video, which is what made it feel hung.
+    """
+    from app.models import Speaker
+    from app.pipeline import tts
+
+    monkeypatch.setattr(tts, "tts_path", lambda job, sid: tmp_path / f"seg_{sid}.wav")
+    calls: list[int] = []
+
+    def fake_synthesize(text, voice_id, model, speed, dest, client=None):
+        calls.append(int(dest.stem.split("_")[1]))
+        sf.write(str(dest), tone(1.0), SAMPLE_RATE)
+        return 1.0
+
+    monkeypatch.setattr(tts, "synthesize", fake_synthesize)
+
+    segments = [
+        Segment(id=i, start=i * 2.0, end=i * 2.0 + 2.0, speaker="a", text="x", translated=f"line {i}")
+        for i in range(6)
+    ]
+    speakers = [Speaker(id="a", label="Speaker 1", gender="male", voice_id="v1")]
+
+    tts.synthesize_all("job", segments, speakers, 12.0, "model")
+    assert len(calls) == 6
+
+    calls.clear()
+    characters = tts.synthesize_all("job", segments, speakers, 12.0, "model")
+    assert calls == [], "nothing changed, so nothing should have been sent"
+    assert characters == 0
+
+
+def test_progress_reaches_every_segment(tmp_path, monkeypatch):
+    """Progress must account for cached segments too, or the bar stalls."""
+    from app.models import Speaker
+    from app.pipeline import tts
+
+    monkeypatch.setattr(tts, "tts_path", lambda job, sid: tmp_path / f"seg_{sid}.wav")
+    monkeypatch.setattr(
+        tts,
+        "synthesize",
+        lambda text, voice_id, model, speed, dest, client=None: (
+            sf.write(str(dest), tone(1.0), SAMPLE_RATE) or 1.0
+        ),
+    )
+
+    seen: list[tuple[int, int]] = []
+    segments = [
+        Segment(id=i, start=i * 2.0, end=i * 2.0 + 2.0, speaker="a", text="x", translated=f"l{i}")
+        for i in range(4)
+    ]
+    speakers = [Speaker(id="a", label="Speaker 1", gender="male", voice_id="v1")]
+
+    tts.synthesize_all("job", segments, speakers, 8.0, "model", on_progress=lambda d, t: seen.append((d, t)))
+
+    assert seen, "no progress was reported"
+    assert seen[-1] == (4, 4), f"progress ended at {seen[-1]}, expected (4, 4)"

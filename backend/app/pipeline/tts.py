@@ -2,6 +2,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import httpx
@@ -33,8 +36,19 @@ def _fingerprint(text: str, voice_id: str, model: str, speed: float) -> str:
     return hashlib.sha256(raw).hexdigest()[:16]
 
 
-def synthesize(text: str, voice_id: str, model: str, speed: float, dest: Path) -> float:
-    """Render one segment to a 24 kHz mono wav. Returns its duration in seconds."""
+def synthesize(
+    text: str,
+    voice_id: str,
+    model: str,
+    speed: float,
+    dest: Path,
+    client: httpx.Client | None = None,
+) -> float:
+    """Render one segment to a 24 kHz mono wav. Returns its duration in seconds.
+
+    Retries transient failures rather than waiting out a long timeout: a stalled
+    request used to hang a whole re-dub with nothing visible on screen.
+    """
     settings = get_settings()
     if not settings.elevenlabs_api_key:
         raise TTSError("ELEVENLABS_API_KEY is not set")
@@ -44,32 +58,64 @@ def synthesize(text: str, voice_id: str, model: str, speed: float, dest: Path) -
         "model_id": model,
         "voice_settings": {**VOICE_SETTINGS, "speed": round(speed, 3)},
     }
+    request = {
+        "url": TTS_URL.format(voice_id=voice_id),
+        "headers": {
+            "xi-api-key": settings.elevenlabs_api_key,
+            "Content-Type": "application/json",
+        },
+        "params": {"output_format": f"pcm_{SAMPLE_RATE}"},
+        "json": body,
+    }
 
-    with httpx.Client(timeout=settings.request_timeout) as client:
-        resp = client.post(
-            TTS_URL.format(voice_id=voice_id),
-            headers={
-                "xi-api-key": settings.elevenlabs_api_key,
-                "Content-Type": "application/json",
-            },
-            params={"output_format": f"pcm_{SAMPLE_RATE}"},
-            json=body,
-        )
+    owned = client is None
+    http = client or httpx.Client(timeout=settings.tts_timeout)
+    try:
+        last: Exception | None = None
+        for attempt in range(settings.tts_retries + 1):
+            try:
+                resp = http.post(**request)
+            except (httpx.TimeoutException, httpx.TransportError) as exc:
+                last = exc
+                if attempt < settings.tts_retries:
+                    time.sleep(1.5 * (attempt + 1))
+                    continue
+                raise TTSError(f"TTS request failed after retries: {exc}") from exc
 
-    if resp.status_code >= 400:
-        raise TTSError(f"TTS returned {resp.status_code}: {resp.text[:400]}")
+            # Rate limiting and upstream hiccups are worth another go; a 400 is not.
+            if resp.status_code in (429, 500, 502, 503, 504) and attempt < settings.tts_retries:
+                time.sleep(1.5 * (attempt + 1))
+                continue
+            if resp.status_code >= 400:
+                raise TTSError(f"TTS returned {resp.status_code}: {resp.text[:400]}")
 
-    pcm = np.frombuffer(resp.content, dtype="<i2")
-    if pcm.size == 0:
-        raise TTSError("TTS returned no audio")
+            pcm = np.frombuffer(resp.content, dtype="<i2")
+            if pcm.size == 0:
+                raise TTSError("TTS returned no audio")
 
-    sf.write(str(dest), pcm, SAMPLE_RATE, subtype="PCM_16")
-    return pcm.size / SAMPLE_RATE
+            sf.write(str(dest), pcm, SAMPLE_RATE, subtype="PCM_16")
+            return pcm.size / SAMPLE_RATE
+
+        raise TTSError(f"TTS request failed: {last}")
+    finally:
+        if owned:
+            http.close()
 
 
 def target_seconds(slot) -> float:
     """The window synthesis should aim at: the original speaker's own turn."""
     return slot.preferred if slot.preferred > 0 else slot.hard
+
+
+def _cached(meta_path: Path, dest: Path, fingerprint: str) -> dict | None:
+    """A previous render of exactly this text, voice and model, if there is one."""
+    if not (meta_path.exists() and dest.exists()):
+        return None
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError:
+        return None
+    return meta if meta.get("fingerprint") == fingerprint else None
 
 
 def synthesize_all(
@@ -82,71 +128,102 @@ def synthesize_all(
 ) -> int:
     """Synthesize every segment, aiming each render at its slot.
 
-    A render that already lands near the right length needs little or no tempo
-    correction later, and asking the voice to speak faster sounds better than
-    stretching finished audio. Anything still out of range is handled by atempo
-    during assembly, which is also where the hard boundaries are enforced.
+    Segments are independent, so the ones that actually need rendering go out
+    concurrently over a shared connection pool. Rendering them one at a time was
+    what made changing a single speaker's voice feel like the job had hung: a
+    fifty-line video meant fifty sequential round trips, each able to stall for
+    the full request timeout.
+
+    Anything whose text, voice and model are unchanged is reused from the last
+    render, so switching one speaker only pays for that speaker's lines.
     """
     settings = get_settings()
     voice_by_speaker = {s.id: s for s in speakers}
     slots = compute_slots(segments, total_duration)
-    characters = 0
+
+    pending: list[tuple[Segment, Speaker, float, Path, Path, str]] = []
+    done = 0
+    total = len(segments)
 
     for index, seg in enumerate(segments):
         text = (seg.translated or "").strip()
         dest = tts_path(job_id, seg.id)
         meta_path = dest.with_suffix(".json")
+        seg.slot_end = round(slots[index].preferred_end, 4)
 
         if not text:
             seg.tts_duration = 0.0
             seg.speed = 1.0
             dest.unlink(missing_ok=True)
             meta_path.unlink(missing_ok=True)
+            done += 1
             continue
 
         speaker = voice_by_speaker.get(seg.speaker)
         if not speaker or not speaker.voice_id:
             raise TTSError(f"no voice assigned for speaker {seg.speaker}")
 
-        slot = slots[index]
-        target = target_seconds(slot)
-        seg.slot_end = round(slot.preferred_end, 4)
-
-        # Reuse an identical previous render - this is what makes editing one
-        # line cheap instead of re-rendering the whole video.
         fingerprint = _fingerprint(text, speaker.voice_id, model, 1.0)
-        cached = None
-        if meta_path.exists() and dest.exists():
-            try:
-                cached = json.loads(meta_path.read_text(encoding="utf-8"))
-            except json.JSONDecodeError:
-                cached = None
+        meta = _cached(meta_path, dest, fingerprint)
+        if meta:
+            seg.tts_duration = round(float(meta["duration"]), 3)
+            seg.speed = round(float(meta.get("speed", 1.0)), 3)
+            done += 1
+            continue
 
-        if cached and cached.get("fingerprint") == fingerprint:
-            duration = float(cached["duration"])
-            speed = float(cached.get("speed", 1.0))
-        else:
-            duration = synthesize(text, speaker.voice_id, model, 1.0, dest)
-            characters += len(text)
-            speed = 1.0
+        pending.append(
+            (seg, speaker, target_seconds(slots[index]), dest, meta_path, fingerprint)
+        )
 
-            # Overshooting its own turn is the common case for Hindi over
-            # Tamil; nudge the voice faster before atempo has to.
-            if target > 0 and duration / target > 1.05:
-                speed = min(duration / target, settings.tts_speed_max)
-                if speed > 1.005:
-                    duration = synthesize(text, speaker.voice_id, model, speed, dest)
-                    characters += len(text)
+    if on_progress:
+        on_progress(done, total)
 
-            meta_path.write_text(
-                json.dumps({"fingerprint": fingerprint, "duration": duration, "speed": speed}),
-                encoding="utf-8",
-            )
+    if not pending:
+        return 0
 
+    characters = 0
+    counter = threading.Lock()
+
+    def render(job) -> int:
+        nonlocal done, characters
+        seg, speaker, target, dest, meta_path, fingerprint = job
+
+        duration = synthesize(seg.translated.strip(), speaker.voice_id, model, 1.0, dest, client)
+        used = len(seg.translated.strip())
+        speed = 1.0
+
+        # Overshooting its own turn is the common case translating into a
+        # longer language; nudge the voice faster before atempo has to.
+        if target > 0 and duration / target > 1.05:
+            speed = min(duration / target, settings.tts_speed_max)
+            if speed > 1.005:
+                duration = synthesize(
+                    seg.translated.strip(), speaker.voice_id, model, speed, dest, client
+                )
+                used += len(seg.translated.strip())
+
+        meta_path.write_text(
+            json.dumps({"fingerprint": fingerprint, "duration": duration, "speed": speed}),
+            encoding="utf-8",
+        )
         seg.tts_duration = round(duration, 3)
         seg.speed = round(speed, 3)
 
-        if on_progress:
-            on_progress(index + 1, len(segments))
+        with counter:
+            done += 1
+            characters += used
+            if on_progress:
+                on_progress(done, total)
+        return used
+
+    workers = max(1, min(settings.tts_concurrency, len(pending)))
+    with httpx.Client(
+        timeout=settings.tts_timeout,
+        limits=httpx.Limits(max_connections=workers, max_keepalive_connections=workers),
+    ) as client:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            # list() re-raises the first failure, so a broken key or voice stops
+            # the job instead of silently producing a half-rendered dub.
+            list(pool.map(render, pending))
 
     return characters

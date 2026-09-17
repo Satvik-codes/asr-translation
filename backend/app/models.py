@@ -95,6 +95,9 @@ class Stage(BaseModel):
     duration: float | None = None
     message: str | None = None
     error: str | None = None
+    # 0-1 while a long stage runs. Progress arrives over SSE too, but the UI
+    # also polls, so it has to survive in the saved job.
+    progress: float | None = None
 
 
 class Usage(BaseModel):

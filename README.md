@@ -139,6 +139,12 @@ Changing a speaker's voice or gender asks for confirmation, then re-records **on
 that speaker's lines**; everyone else's audio is reused from cache. Same for editing
 a single translated line. `tests/test_timing.py` asserts both.
 
+Renders run `TTS_CONCURRENCY` at a time (default 4) over one connection pool —
+roughly 3.5x faster than the one-at-a-time loop that made a re-dub look hung. Each
+call has a 90 s timeout and two retries on rate limits and 5xx, so one stalled
+request no longer freezes the job. Progress is written to the job as it goes, so the
+percentage keeps moving whether the UI is on the event stream or polling.
+
 ### Gender detection, and why you confirm it
 
 Pitch (median of per-chunk medians, threshold 160 Hz) scores **16/16** on recorded

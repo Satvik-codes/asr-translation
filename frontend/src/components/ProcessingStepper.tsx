@@ -62,11 +62,15 @@ export default function ProcessingStepper({ job, compact = false }: Props) {
                 >
                   {STAGE_LABELS[stage.name] ?? stage.name}
                 </span>
-                {stage.duration != null && (
+                {stage.status === 'running' && stage.progress != null ? (
+                  <span className="shrink-0 text-xs tabular-nums text-[var(--color-accent)]">
+                    {Math.round(stage.progress * 100)}%
+                  </span>
+                ) : stage.duration != null ? (
                   <span className="shrink-0 text-xs tabular-nums text-[var(--color-faint)]">
                     {stage.duration.toFixed(1)}s
                   </span>
-                )}
+                ) : null}
               </div>
               {stage.message && (
                 <div className="truncate text-xs text-[var(--color-muted)]">{stage.message}</div>

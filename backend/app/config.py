@@ -52,6 +52,15 @@ class Settings(BaseSettings):
 
     request_timeout: float = 600.0
 
+    # One TTS call is a few seconds. A 600s ceiling meant a single stalled
+    # request froze a re-dub for ten minutes with nothing on screen, so voice
+    # rendering gets its own short timeout and retries instead.
+    tts_timeout: float = 90.0
+    tts_retries: int = 2
+    # Segments are independent, so they render in parallel. Keep this at or
+    # under the concurrent-request limit of your ElevenLabs plan.
+    tts_concurrency: int = 4
+
 
 @lru_cache
 def get_settings() -> Settings:

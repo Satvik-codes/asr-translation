@@ -185,9 +185,9 @@ def _run_job_locked(job_id: str, only: list[str] | None) -> Job:
                         speaker.voice_id = prior.voice_id
                         speaker.voice_name = prior.voice_name
                         speaker.overridden = True
-                stage.message = ", ".join(
-                    f"{s.label}: {s.gender} ({s.gender_confidence:.0%})"
-                    for s in job.speakers
+                stage.message = (
+                    f"{len(job.speakers)} speaker(s): "
+                    + ", ".join(s.label for s in job.speakers)
                 )
 
         # Everything above is cheap and reversible. Everything below spends
@@ -222,14 +222,25 @@ def _run_job_locked(job_id: str, only: list[str] | None) -> Job:
         if should_run("synthesize"):
             with _stage(job, "synthesize") as stage:
 
+                last_saved = [0.0]
+
                 def progress(done: int, total: int) -> None:
+                    fraction = round(done / total, 3) if total else 1.0
+                    stage.progress = fraction
+                    stage.message = f"{done} of {total} lines"
                     _emit(
                         job,
                         "stage",
                         stage="synthesize",
                         status="running",
-                        progress=round(done / total, 3),
+                        progress=fraction,
                     )
+                    # Persist at most once a second: the UI polls job.json, but
+                    # writing it on every segment would thrash the disk.
+                    now = time.monotonic()
+                    if now - last_saved[0] > 1.0:
+                        last_saved[0] = now
+                        save_job(job)
 
                 characters = tts.synthesize_all(
                     job.id,

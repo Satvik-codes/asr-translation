@@ -75,7 +75,15 @@ export default function App() {
   const muxed = job.stages.find((s) => s.name === 'mux')
   const everRendered = muxed?.status === 'done'
   const running = job.stages.find((s) => s.status === 'running')
-  const stageLabel = running ? STAGE_LABELS[running.name] ?? running.name : undefined
+  // Include the count while rendering voices, so a re-dub shows movement
+  // rather than an indefinite spinner.
+  const stageLabel = running
+    ? [STAGE_LABELS[running.name] ?? running.name, running.progress != null
+        ? `${Math.round(running.progress * 100)}%`
+        : null]
+        .filter(Boolean)
+        .join(' · ')
+    : undefined
 
   // Stopped after profiling, waiting to be told who is who.
   if (job.status === 'awaiting_speakers') {

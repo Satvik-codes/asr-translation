@@ -50,6 +50,7 @@ export interface Stage {
   duration: number | null
   message: string | null
   error: string | null
+  progress: number | null
 }
 
 export interface Usage {
@@ -121,7 +122,7 @@ export const STAGE_LABELS: Record<string, string> = {
   extract: 'Extract audio',
   separate: 'Separate voices from music',
   transcribe: 'Transcribe & diarize',
-  profile: 'Detect speaker gender',
+  profile: 'Identify speakers',
   translate: 'Translate',
   assign: 'Assign voices',
   synthesize: 'Generate voiceover',
