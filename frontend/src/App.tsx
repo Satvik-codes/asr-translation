@@ -1,0 +1,177 @@
+import { useCallback, useEffect, useRef, useState } from 'react'
+import ConfirmSpeakers from './components/ConfirmSpeakers'
+import DualPlayer from './components/DualPlayer'
+import MetricsPanel from './components/MetricsPanel'
+import ProcessingStepper from './components/ProcessingStepper'
+import SpeakerPanel from './components/SpeakerPanel'
+import SpeakerTimeline from './components/SpeakerTimeline'
+import TranscriptTable from './components/TranscriptTable'
+import UploadPanel from './components/UploadPanel'
+import { STAGE_LABELS } from './api/types'
+import { useJob } from './hooks/useJob'
+import { useSyncedPlayers } from './hooks/useSyncedPlayers'
+
+export default function App() {
+  // Keep the job id in the URL so a refresh mid-render doesn't lose the job.
+  const [jobId, setJobId] = useState<string | null>(
+    () => window.location.hash.replace('#', '') || null,
+  )
+  const { job, error, setJob, busy } = useJob(jobId)
+  const players = useSyncedPlayers()
+  const sampleTimer = useRef<number | null>(null)
+
+  useEffect(() => {
+    window.location.hash = jobId ?? ''
+  }, [jobId])
+
+  // A freshly opened job should play the dub - that is the thing worth hearing.
+  const { setActiveTrack } = players
+  useEffect(() => {
+    if (jobId) setActiveTrack('dubbed')
+  }, [jobId, setActiveTrack])
+
+  const playSample = useCallback(
+    (start: number, end: number) => {
+      players.setActiveTrack('original')
+      players.seek(start)
+      players.play()
+      if (sampleTimer.current) window.clearTimeout(sampleTimer.current)
+      sampleTimer.current = window.setTimeout(
+        () => players.pause(),
+        Math.max(500, (end - start) * 1000),
+      )
+    },
+    [players],
+  )
+
+  if (!jobId) {
+    return (
+      <div className="h-screen overflow-y-auto">
+        <UploadPanel onCreated={setJobId} />
+      </div>
+    )
+  }
+
+  if (error && !job) {
+    return (
+      <Shell onReset={() => setJobId(null)}>
+        <div className="rounded-lg border border-[var(--color-bad)]/30 bg-[var(--color-bad-soft)] px-4 py-3 text-sm text-[var(--color-bad)]">
+          Could not load job {jobId}: {error}
+        </div>
+      </Shell>
+    )
+  }
+
+  if (!job) {
+    return (
+      <Shell onReset={() => setJobId(null)}>
+        <div className="text-[var(--color-muted)]">Loading…</div>
+      </Shell>
+    )
+  }
+
+  // The review screen needs one finished render; after that a re-dub keeps the
+  // screen up and shows its progress over the dubbed player instead.
+  const muxed = job.stages.find((s) => s.name === 'mux')
+  const everRendered = muxed?.status === 'done'
+  const running = job.stages.find((s) => s.status === 'running')
+  const stageLabel = running ? STAGE_LABELS[running.name] ?? running.name : undefined
+
+  // Stopped after profiling, waiting to be told who is who.
+  if (job.status === 'awaiting_speakers') {
+    return (
+      <Shell onReset={() => setJobId(null)} title={job.filename}>
+        <ConfirmSpeakers job={job} onConfirmed={setJob} />
+      </Shell>
+    )
+  }
+
+  if (!everRendered) {
+    return (
+      <Shell onReset={() => setJobId(null)} title={job.filename}>
+        <div className="h-full overflow-y-auto">
+          <ProcessingStepper job={job} />
+        </div>
+      </Shell>
+    )
+  }
+
+  return (
+    <Shell onReset={() => setJobId(null)} title={job.filename} status={job.status}>
+      <div className="grid h-full min-h-0 gap-3 xl:grid-cols-[minmax(0,1fr)_24rem]">
+        <div className="flex min-h-0 flex-col gap-3">
+          <DualPlayer job={job} players={players} busy={busy} stageLabel={stageLabel} />
+          <SpeakerTimeline
+            job={job}
+            currentTime={players.currentTime}
+            onSeek={players.seek}
+          />
+          <div className="card min-h-0 shrink-0 p-3">
+            <SpeakerPanel
+              job={job}
+              busy={busy}
+              onChanged={setJob}
+              onPlaySample={playSample}
+            />
+          </div>
+        </div>
+
+        <aside className="flex min-h-0 flex-col gap-3">
+          <TranscriptTable
+            job={job}
+            currentTime={players.currentTime}
+            busy={busy}
+            onSeek={players.seek}
+            onChanged={setJob}
+          />
+          <MetricsPanel job={job} />
+        </aside>
+      </div>
+    </Shell>
+  )
+}
+
+function Shell({
+  children,
+  onReset,
+  title,
+  status,
+}: {
+  children: React.ReactNode
+  onReset: () => void
+  title?: string
+  status?: string
+}) {
+  return (
+    <div className="flex h-screen w-screen flex-col overflow-hidden">
+      <header className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-[var(--color-line)] bg-[var(--color-surface)] px-4 py-2.5">
+        <div className="min-w-0">
+          <h1 className="text-base font-semibold tracking-tight">AI Video Dubbing</h1>
+          {title && (
+            <p className="truncate text-xs text-[var(--color-muted)]">{title}</p>
+          )}
+        </div>
+        <div className="flex items-center gap-2">
+          {status === 'running' && (
+            <span className="flex items-center gap-1.5 rounded-full bg-[var(--color-accent-soft)] px-2.5 py-1 text-xs text-[var(--color-accent)]">
+              <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[var(--color-accent)]" />
+              Rendering
+            </span>
+          )}
+          {status === 'error' && (
+            <span className="rounded-full bg-[var(--color-bad-soft)] px-2.5 py-1 text-xs text-[var(--color-bad)]">
+              Failed
+            </span>
+          )}
+          <button
+            onClick={onReset}
+            className="focusable rounded-lg border border-[var(--color-line)] px-3 py-1.5 text-sm transition hover:border-[var(--color-accent)] hover:text-[var(--color-accent)]"
+          >
+            New video
+          </button>
+        </div>
+      </header>
+      <main className="min-h-0 flex-1 overflow-hidden p-3">{children}</main>
+    </div>
+  )
+}

@@ -1,0 +1,13 @@
+# Optional extras, not installed in the deployed image.
+#
+# Needed only for:
+#   SEPARATION_BACKEND=demucs   - keep the original music under the dub
+#   GENDER_MODEL_ENABLED=true   - neural gender classification
+#
+# These pull in several GB. Demucs on CPU runs ~14x realtime, so it is only
+# worth installing where there is a GPU:
+#   pip install torch torchaudio --index-url https://download.pytorch.org/whl/cu124
+torch>=2.2
+torchaudio>=2.2
+demucs>=4.0
+transformers>=4.40

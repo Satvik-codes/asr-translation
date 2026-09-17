@@ -1,0 +1,33 @@
+# Render blueprint. Create the service with: New > Blueprint, pointed at this repo.
+services:
+  - type: web
+    name: asr-dubbing
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    plan: starter          # free tier has no persistent disk and sleeps mid-job
+    healthCheckPath: /api/health
+
+    envVars:
+      - key: ELEVENLABS_API_KEY
+        sync: false        # set in the Render dashboard, never committed
+      - key: OPENAI_API_KEY
+        sync: false
+      - key: OPENAI_MODEL
+        value: gpt-5.6-terra
+      - key: DATA_DIR
+        value: /data
+      - key: FRONTEND_DIR
+        value: /app/static
+      # Keeping the original music would need demucs (a GPU) or per-minute
+      # spend on the ElevenLabs isolator. Off by default; see README.
+      - key: SEPARATION_BACKEND
+        value: none
+      - key: GENDER_MODEL_ENABLED
+        value: "false"
+
+    # Jobs, renders and voice preferences all live here. Without this disk the
+    # container's filesystem is wiped on every deploy and every output is lost.
+    disk:
+      name: asr-dubbing-data
+      mountPath: /data
+      sizeGB: 10

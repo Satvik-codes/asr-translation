@@ -1,0 +1,357 @@
+"""Timing guarantees: exact starts, exact cuts, and speaker-accurate interruptions.
+
+These are the tests that matter for "when Lilly cuts Neil off, Neil stops on that
+sample and Lilly starts on it". Everything here runs on real wav files through
+real ffmpeg atempo, because the whole point is sample-level behaviour and a mock
+would prove nothing.
+"""
+from __future__ import annotations
+
+import numpy as np
+import pytest
+import soundfile as sf
+
+from app.models import Segment
+from app.pipeline import assemble
+from app.pipeline.media import SAMPLE_RATE
+from app.pipeline.timeline import Slot, compute_slots, plan_fit
+
+MAX_UP = 1.60
+MIN_DOWN = 0.85
+
+
+def tone(seconds: float, freq: float = 220.0, lead_silence: float = 0.0) -> np.ndarray:
+    lead = np.zeros(int(SAMPLE_RATE * lead_silence), dtype=np.float32)
+    t = np.linspace(0, seconds, int(SAMPLE_RATE * seconds), endpoint=False)
+    return np.concatenate([lead, (0.5 * np.sin(2 * np.pi * freq * t)).astype(np.float32)])
+
+
+def first_sound(track: np.ndarray, threshold: float = 0.02) -> int | None:
+    loud = np.flatnonzero(np.abs(track) > threshold)
+    return int(loud[0]) if loud.size else None
+
+
+def last_sound(track: np.ndarray, threshold: float = 0.02) -> int | None:
+    loud = np.flatnonzero(np.abs(track) > threshold)
+    return int(loud[-1]) if loud.size else None
+
+
+# --- slot boundaries --------------------------------------------------------
+
+
+def test_hard_boundary_is_the_next_speaker_start():
+    segments = [
+        Segment(id=0, start=0.0, end=10.0, speaker="neil", text="a"),
+        Segment(id=1, start=4.0, end=8.0, speaker="lilly", text="b"),
+    ]
+    slots = compute_slots(segments, 12.0)
+
+    # Neil is interrupted at 4.0 even though his sentence ran to 10.0.
+    assert slots[0].hard_end == pytest.approx(4.0)
+    assert slots[0].preferred_end == pytest.approx(4.0)
+    # Lilly owns everything after, to the end of the video.
+    assert slots[1].start == pytest.approx(4.0)
+    assert slots[1].hard_end == pytest.approx(12.0)
+
+
+def test_slot_prefers_own_end_but_keeps_following_silence_available():
+    segments = [
+        Segment(id=0, start=0.0, end=2.0, speaker="s", text="a"),
+        Segment(id=1, start=6.0, end=7.0, speaker="s", text="b"),
+    ]
+    slots = compute_slots(segments, 10.0)
+
+    assert slots[0].preferred_end == pytest.approx(2.0)  # where they stopped
+    assert slots[0].hard_end == pytest.approx(6.0)       # silence is borrowable
+    assert slots[0].preferred == pytest.approx(2.0)
+    assert slots[0].hard == pytest.approx(6.0)
+
+
+def test_slots_follow_playback_order_not_list_order():
+    segments = [
+        Segment(id=0, start=5.0, end=7.0, speaker="b", text="second"),
+        Segment(id=1, start=0.0, end=3.0, speaker="a", text="first"),
+    ]
+    slots = compute_slots(segments, 9.0)
+
+    # Segment 1 plays first, so its boundary is segment 0's start.
+    assert slots[1].hard_end == pytest.approx(5.0)
+    assert slots[0].hard_end == pytest.approx(9.0)
+
+
+# --- fit planning -----------------------------------------------------------
+
+
+def test_short_clip_stretches_gently_then_pads():
+    slot = Slot(start=0.0, preferred_end=4.0, hard_end=8.0)
+    plan = plan_fit(2.0, slot, MAX_UP, MIN_DOWN)
+
+    assert plan.tempo == pytest.approx(MIN_DOWN)  # clamped, not stretched to 0.5
+    assert plan.target == pytest.approx(4.0)
+    assert plan.truncated == 0.0
+
+
+def test_short_clip_is_slowed_not_left_hanging():
+    """A dub that finishes early should stretch toward the original's end.
+
+    Speeding up was already handled; without the matching slow-down a short
+    line just stopped dead and left a hole where the speaker was still talking.
+    """
+    slot = Slot(start=0.0, preferred_end=4.0, hard_end=8.0)
+    plan = plan_fit(3.4, slot, MAX_UP, MIN_DOWN)
+
+    assert plan.tempo == pytest.approx(0.85, abs=0.01)  # slowed to fill
+    assert plan.tempo < 1.0
+    assert plan.target == pytest.approx(4.0)
+
+
+def test_very_short_clip_slows_to_the_limit_then_pads():
+    """Past the limit it pads instead - a crawl sounds worse than a pause."""
+    slot = Slot(start=0.0, preferred_end=10.0, hard_end=12.0)
+    plan = plan_fit(2.0, slot, MAX_UP, MIN_DOWN)
+
+    assert plan.tempo == pytest.approx(MIN_DOWN)
+    assert plan.target == pytest.approx(10.0)
+    # 2s at 0.85 is ~2.35s of speech, so the rest of the slot becomes a pause,
+    # which is what the original had there anyway.
+
+
+def test_slightly_long_clip_fits_its_own_window():
+    slot = Slot(start=0.0, preferred_end=4.0, hard_end=9.0)
+    plan = plan_fit(5.0, slot, MAX_UP, MIN_DOWN)
+
+    assert plan.tempo == pytest.approx(1.25)
+    assert plan.target == pytest.approx(4.0)  # ends where the speaker ended
+    assert plan.truncated == 0.0
+
+
+def test_very_long_clip_borrows_following_silence_before_speeding_up():
+    slot = Slot(start=0.0, preferred_end=4.0, hard_end=10.0)
+    plan = plan_fit(12.0, slot, MAX_UP, MIN_DOWN)
+
+    # 12s at the 1.6x cap needs 7.5s, and the silence allows it.
+    assert plan.tempo == pytest.approx(MAX_UP, abs=0.01)
+    assert plan.target == pytest.approx(7.5, abs=0.01)
+    assert plan.truncated == pytest.approx(0.0, abs=0.01)
+
+
+def test_long_clip_against_an_interruption_truncates_and_reports_it():
+    # Interrupted after 2s with 12s of speech to deliver: impossible, so it must
+    # be cut and the loss reported rather than spilling over the interrupter.
+    slot = Slot(start=0.0, preferred_end=2.0, hard_end=2.0)
+    plan = plan_fit(12.0, slot, MAX_UP, MIN_DOWN)
+
+    assert plan.tempo == pytest.approx(MAX_UP)
+    assert plan.target == pytest.approx(2.0)
+    assert plan.truncated > 5.0
+
+
+def test_zero_length_clip_is_harmless():
+    slot = Slot(start=0.0, preferred_end=3.0, hard_end=5.0)
+    plan = plan_fit(0.0, slot, MAX_UP, MIN_DOWN)
+    assert plan.tempo == 1.0
+    assert plan.truncated == 0.0
+
+
+# --- silence trimming -------------------------------------------------------
+
+
+def test_trim_silence_removes_leading_pad():
+    clip = tone(1.0, lead_silence=0.5)
+    trimmed = assemble.trim_silence(clip, SAMPLE_RATE)
+
+    assert clip.size == pytest.approx(SAMPLE_RATE * 1.5, abs=SAMPLE_RATE * 0.02)
+    # Within one 10 ms analysis window of the true speech length.
+    assert trimmed.size == pytest.approx(SAMPLE_RATE * 1.0, abs=SAMPLE_RATE * 0.02)
+
+
+def test_trim_silence_leaves_pure_silence_alone():
+    silent = np.zeros(SAMPLE_RATE, dtype=np.float32)
+    assert assemble.trim_silence(silent, SAMPLE_RATE).size == silent.size
+
+
+# --- assembly: the guarantees that matter -----------------------------------
+
+
+@pytest.fixture
+def clips(tmp_path, monkeypatch):
+    monkeypatch.setattr(assemble, "tts_path", lambda job, sid: tmp_path / f"seg_{sid}.wav")
+    monkeypatch.setattr(assemble, "bed_path", lambda job: tmp_path / "missing_bed.wav")
+    return tmp_path
+
+
+def test_interrupted_speaker_is_cut_at_the_interruption_sample(clips):
+    """Neil talks over Lilly's entry; his dub must stop where she starts."""
+    segments = [
+        Segment(id=0, start=0.0, end=10.0, speaker="neil", text="a", translated="a"),
+        Segment(id=1, start=4.0, end=8.0, speaker="lilly", text="b", translated=""),
+    ]
+    # Ten seconds of speech for a slot that ends at 4.0.
+    sf.write(str(clips / "seg_0.wav"), tone(10.0), SAMPLE_RATE)
+
+    assemble.assemble("job", segments, 12.0, clips / "dub.wav")
+    track, _ = sf.read(str(clips / "dub.wav"), dtype="float32")
+
+    cut = int(round(4.0 * SAMPLE_RATE))
+    # Audible right up to the interruption...
+    assert np.max(np.abs(track[cut - 2000 : cut - 200])) > 0.05
+    # ...and silent from it onward. No bleed over Lilly.
+    assert np.max(np.abs(track[cut:])) < 1e-3
+    assert segments[0].drift > 0  # the loss is reported, not hidden
+
+
+def test_second_speaker_starts_on_the_exact_sample(clips):
+    """Lilly's first sample of speech must land on her segment start."""
+    segments = [
+        Segment(id=0, start=0.0, end=4.0, speaker="neil", text="a", translated=""),
+        Segment(id=1, start=4.0, end=8.0, speaker="lilly", text="b", translated="b"),
+    ]
+    # Half a second of TTS padding in front, which must be trimmed away.
+    sf.write(str(clips / "seg_1.wav"), tone(3.0, freq=440.0, lead_silence=0.5), SAMPLE_RATE)
+
+    assemble.assemble("job", segments, 12.0, clips / "dub.wav")
+    track, _ = sf.read(str(clips / "dub.wav"), dtype="float32")
+
+    expected = int(round(4.0 * SAMPLE_RATE))
+    actual = first_sound(track)
+    assert actual is not None
+    # Inside 5 ms of the original speaker's first sample.
+    assert abs(actual - expected) < SAMPLE_RATE * 0.005
+
+
+def test_back_to_back_turns_do_not_overlap(clips):
+    """Three turns, each over-long. None may bleed into the next."""
+    segments = [
+        Segment(id=0, start=0.0, end=3.0, speaker="a", text="x", translated="x"),
+        Segment(id=1, start=3.0, end=6.0, speaker="b", text="y", translated="y"),
+        Segment(id=2, start=6.0, end=9.0, speaker="a", text="z", translated="z"),
+    ]
+    for i in range(3):
+        sf.write(str(clips / f"seg_{i}.wav"), tone(8.0), SAMPLE_RATE)
+
+    assemble.assemble("job", segments, 9.0, clips / "dub.wav")
+
+    for segment, boundary in zip(segments, [3.0, 6.0, 9.0]):
+        # Nothing may be scheduled past its boundary.
+        assert segment.slot_end <= boundary + 1e-6
+        assert segment.start + (segment.tts_duration or 0) <= boundary + 1e-3
+
+
+def test_dub_ends_where_the_original_line_ended(clips):
+    """A line that fits should finish on the original's end, not drift past it."""
+    segments = [
+        Segment(id=0, start=1.0, end=5.0, speaker="a", text="x", translated="x"),
+        Segment(id=1, start=8.0, end=9.0, speaker="b", text="y", translated=""),
+    ]
+    sf.write(str(clips / "seg_0.wav"), tone(4.6), SAMPLE_RATE)  # 15% over its window
+
+    assemble.assemble("job", segments, 10.0, clips / "dub.wav")
+    track, _ = sf.read(str(clips / "dub.wav"), dtype="float32")
+
+    end = last_sound(track)
+    assert end is not None
+    # Speech stops at 5.0s, the original line's end, within a fade's width.
+    assert abs(end - int(round(5.0 * SAMPLE_RATE))) < SAMPLE_RATE * 0.02
+    assert segments[0].atempo > 1.0  # it was fitted, not truncated
+    assert segments[0].drift == pytest.approx(0.0, abs=0.01)
+
+
+def test_background_bed_is_mixed_under_the_dub(clips):
+    bed = clips / "bed.wav"
+    sf.write(str(bed), 0.1 * tone(10.0, freq=110.0), SAMPLE_RATE)
+
+    segments = [Segment(id=0, start=2.0, end=4.0, speaker="a", text="x", translated="x")]
+    sf.write(str(clips / "seg_0.wav"), tone(2.0), SAMPLE_RATE)
+
+    assemble.assemble("job", segments, 10.0, clips / "dub.wav", background=bed)
+    track, _ = sf.read(str(clips / "dub.wav"), dtype="float32")
+
+    # Bed audible where nobody speaks, and louder where the dub sits on top.
+    quiet = np.max(np.abs(track[: int(1.5 * SAMPLE_RATE)]))
+    assert 0.01 < quiet < 0.2
+    assert np.max(np.abs(track[int(2.5 * SAMPLE_RATE) : int(3.5 * SAMPLE_RATE)])) > quiet
+
+
+def test_missing_bed_still_produces_a_full_length_track(clips):
+    segments = [Segment(id=0, start=0.5, end=2.0, speaker="a", text="x", translated="x")]
+    sf.write(str(clips / "seg_0.wav"), tone(1.5), SAMPLE_RATE)
+
+    assemble.assemble("job", segments, 6.0, clips / "dub.wav")
+    info = sf.info(str(clips / "dub.wav"))
+    assert info.frames >= int(6.0 * SAMPLE_RATE)
+
+
+# --- re-dub: only the changed speaker is re-recorded -------------------------
+
+
+def test_changing_one_speakers_voice_rerecords_only_their_lines(tmp_path, monkeypatch):
+    """Switching Speaker 2's voice must re-render Speaker 2 and reuse the rest.
+
+    This is what makes the confirmation dialog honest ("only this speaker is
+    charged for again") and it is also the mechanism that makes a voice change
+    visibly do something at all.
+    """
+    from app.models import Speaker
+    from app.pipeline import tts
+
+    monkeypatch.setattr(tts, "tts_path", lambda job, sid: tmp_path / f"seg_{sid}.wav")
+
+    rendered: list[int] = []
+
+    def fake_synthesize(text, voice_id, model, speed, dest):
+        # Record which segment was actually sent to the API.
+        rendered.append(int(dest.stem.split("_")[1]))
+        sf.write(str(dest), tone(1.0), SAMPLE_RATE)
+        return 1.0
+
+    monkeypatch.setattr(tts, "synthesize", fake_synthesize)
+
+    segments = [
+        Segment(id=0, start=0.0, end=2.0, speaker="a", text="x", translated="hello"),
+        Segment(id=1, start=2.0, end=4.0, speaker="b", text="y", translated="there"),
+        Segment(id=2, start=4.0, end=6.0, speaker="a", text="z", translated="again"),
+    ]
+    speakers = [
+        Speaker(id="a", label="Speaker 1", gender="male", voice_id="voice_a"),
+        Speaker(id="b", label="Speaker 2", gender="female", voice_id="voice_b"),
+    ]
+
+    tts.synthesize_all("job", segments, speakers, 8.0, "model")
+    assert sorted(rendered) == [0, 1, 2]  # first pass renders everything
+
+    # Speaker 2 switches voice; nobody else changes.
+    rendered.clear()
+    speakers[1].voice_id = "voice_b_new"
+    tts.synthesize_all("job", segments, speakers, 8.0, "model")
+
+    assert rendered == [1], "expected only Speaker 2's line to be re-recorded"
+
+
+def test_editing_one_line_rerecords_only_that_line(tmp_path, monkeypatch):
+    from app.models import Speaker
+    from app.pipeline import tts
+
+    monkeypatch.setattr(tts, "tts_path", lambda job, sid: tmp_path / f"seg_{sid}.wav")
+
+    rendered: list[int] = []
+
+    def fake_synthesize(text, voice_id, model, speed, dest):
+        rendered.append(int(dest.stem.split("_")[1]))
+        sf.write(str(dest), tone(1.0), SAMPLE_RATE)
+        return 1.0
+
+    monkeypatch.setattr(tts, "synthesize", fake_synthesize)
+
+    segments = [
+        Segment(id=0, start=0.0, end=2.0, speaker="a", text="x", translated="one"),
+        Segment(id=1, start=2.0, end=4.0, speaker="a", text="y", translated="two"),
+    ]
+    speakers = [Speaker(id="a", label="Speaker 1", gender="male", voice_id="voice_a")]
+
+    tts.synthesize_all("job", segments, speakers, 6.0, "model")
+    rendered.clear()
+
+    segments[1].translated = "two, corrected"
+    tts.synthesize_all("job", segments, speakers, 6.0, "model")
+
+    assert rendered == [1]

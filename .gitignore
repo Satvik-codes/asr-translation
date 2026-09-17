@@ -1,0 +1,23 @@
+# Job data: source videos, renders, TTS clips, voice preferences
+data/
+
+# Secrets
+.env
+backend/.env
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+
+# Node / build output
+node_modules/
+dist/
+*.tsbuildinfo
+
+# Generated speech fixtures - recreate with: python -m tests.make_gender_fixtures
+**/tests/fixtures/
+
+# Scratch
+speaker_samples/
