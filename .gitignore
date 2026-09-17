@@ -21,3 +21,6 @@ dist/
 
 # Scratch
 speaker_samples/
+backend-nest/.env
+backend-nest/node_modules/
+backend-nest/dist/

@@ -12,10 +12,22 @@ STT_URL = "https://api.elevenlabs.io/v1/speech-to-text"
 
 # Segment splitting. Scribe returns a flat word stream, so we rebuild the
 # speaker turns ourselves.
-MAX_GAP = 0.7        # a pause longer than this ends a segment
+# A speaker pausing for breath mid-sentence is not the end of a turn. Splitting
+# on any gap over 0.7s cut sentences into two- and three-word fragments, and a
+# fragment translates badly: with almost no words of its own it picks up context
+# from its neighbours and comes back longer than the original, which then has to
+# be sped up to fit. So a pause only ends a segment when it is long enough to be
+# a real turn boundary, or when the words so far already finished a sentence.
+HARD_GAP = 1.0       # any pause this long ends the turn
+SENTENCE_GAP = 0.45  # a shorter pause ends it only at a sentence boundary
 SOFT_MAX_LEN = 12.0  # past this, break at the next sentence end
 HARD_MAX_LEN = 20.0  # never let a segment exceed this
 SENTENCE_END = re.compile(r"[.!?。।؟]\s*$")
+
+# Fragments that survive the rules above get folded back into the neighbouring
+# turn when they are close enough to be the same breath.
+MIN_FRAGMENT = 1.2   # shorter than this is a fragment, not a turn
+MERGE_GAP = 0.35     # and it merges only across a gap this small
 
 
 class ASRError(RuntimeError):
@@ -119,7 +131,8 @@ def words_to_segments(payload: dict) -> list[Segment]:
 
             if (
                 _speaker_of(w) != _speaker_of(prev)
-                or gap > MAX_GAP
+                or gap > HARD_GAP
+                or (gap > SENTENCE_GAP and SENTENCE_END.search(text_so_far))
                 or length > HARD_MAX_LEN
                 or (length > SOFT_MAX_LEN and SENTENCE_END.search(text_so_far))
             ):
@@ -128,4 +141,39 @@ def words_to_segments(payload: dict) -> list[Segment]:
         buf.append(w)
 
     flush()
-    return segments
+    return _merge_fragments(segments)
+
+
+def _merge_fragments(segments: list[Segment]) -> list[Segment]:
+    """Fold stray fragments back into the turn they belong to.
+
+    Only ever merges *adjacent segments of the same speaker*, so the boundary
+    that makes an interruption land on the right sample is never crossed.
+    """
+    if not segments:
+        return segments
+
+    merged: list[Segment] = [segments[0]]
+
+    for segment in segments[1:]:
+        previous = merged[-1]
+        gap = segment.start - previous.end
+        joined = segment.end - previous.start
+
+        if (
+            segment.speaker == previous.speaker
+            and gap <= MERGE_GAP
+            and joined <= HARD_MAX_LEN
+            and (previous.duration < MIN_FRAGMENT or segment.duration < MIN_FRAGMENT)
+        ):
+            previous.end = segment.end
+            previous.text = f"{previous.text} {segment.text}".strip()
+            previous.words = previous.words + segment.words
+            continue
+
+        merged.append(segment)
+
+    # Ids must stay dense and in playback order; later stages index by them.
+    for index, segment in enumerate(merged):
+        segment.id = index
+    return merged

@@ -12,7 +12,7 @@ import pytest
 import soundfile as sf
 
 from app.models import Segment, Speaker
-from app.pipeline import assemble, gender, media, separation, translate, tts
+from app.pipeline import asr, assemble, gender, media, separation, translate, tts
 
 SR = 16000
 
@@ -41,7 +41,7 @@ def test_segments_split_on_speaker_change():
             word("Reply", 1.1, 1.6, "speaker_1"),
         ],
     }
-    segments = __import__("app.pipeline.asr", fromlist=["x"]).words_to_segments(payload)
+    segments = asr.words_to_segments(payload)
 
     assert len(segments) == 2
     assert segments[0].speaker == "speaker_0"
@@ -60,7 +60,7 @@ def test_segments_split_on_long_pause():
             word("three", 2.9, 3.3),
         ],
     }
-    segments = __import__("app.pipeline.asr", fromlist=["x"]).words_to_segments(payload)
+    segments = asr.words_to_segments(payload)
     assert len(segments) == 2
     assert segments[0].text == "onetwo"
     assert segments[1].start == pytest.approx(2.9)
@@ -74,7 +74,7 @@ def test_segments_ignore_audio_events():
             word("namaste", 1.0, 1.6),
         ],
     }
-    segments = __import__("app.pipeline.asr", fromlist=["x"]).words_to_segments(payload)
+    segments = asr.words_to_segments(payload)
     assert len(segments) == 1
     assert segments[0].text == "namaste"
 
@@ -82,7 +82,7 @@ def test_segments_ignore_audio_events():
 def test_segments_never_exceed_hard_max():
     words = [word(f"w{i}", i * 1.0, i * 1.0 + 0.5) for i in range(40)]
     payload = {"language_code": "en", "words": words}
-    segments = __import__("app.pipeline.asr", fromlist=["x"]).words_to_segments(payload)
+    segments = asr.words_to_segments(payload)
     assert segments, "expected at least one segment"
     assert all(s.duration <= 21.0 for s in segments)
 
@@ -499,3 +499,120 @@ def test_separation_device_falls_back_to_cpu(monkeypatch):
         "S", (), {"separation_device": "auto", "demucs_model": "htdemucs"})())
     # No torch/CUDA in the test environment - must not raise.
     assert separation._device() in ("cpu", "cuda")
+
+
+# --- segmentation: pauses vs. real turn boundaries ---------------------------
+
+
+def test_mid_sentence_breath_does_not_split_a_turn():
+    """A hesitation pause is not the end of a turn.
+
+    Splitting on it produced two-word fragments, and a fragment with almost no
+    words of its own picks up context from its neighbours during translation.
+    """
+    payload = {
+        "language_code": "ta",
+        "words": [
+            word("the", 0.0, 0.3),
+            word("government", 0.3, 0.9),
+            # 0.6s breath - long enough for the old 0.7s rule to be close, and
+            # mid-sentence, so it must not split.
+            word("announced", 1.5, 2.1),
+            word("today", 2.1, 2.5),
+        ],
+    }
+    segments = asr.words_to_segments(payload)
+    assert len(segments) == 1, "a breath mid-sentence split the turn"
+
+
+def test_pause_after_a_finished_sentence_does_split():
+    payload = {
+        "language_code": "ta",
+        "words": [
+            word("First sentence.", 0.0, 1.0),
+            word("Second", 1.6, 2.0),
+            word("sentence", 2.0, 2.4),
+        ],
+    }
+    segments = asr.words_to_segments(payload)
+    assert len(segments) == 2
+
+
+def test_a_long_pause_always_ends_the_turn():
+    payload = {
+        "language_code": "ta",
+        "words": [
+            word("holding", 0.0, 0.6),
+            # 1.4s: past HARD_GAP, a real turn boundary even mid-sentence.
+            word("on", 2.0, 2.4),
+        ],
+    }
+    assert len(asr.words_to_segments(payload)) == 2
+
+
+def test_fragments_are_folded_back_into_their_turn():
+    payload = {
+        "language_code": "ta",
+        "words": [
+            word("Yes.", 0.0, 0.4),
+            word("Absolutely right.", 0.6, 1.4),
+        ],
+    }
+    segments = asr.words_to_segments(payload)
+
+    assert len(segments) == 1
+    assert segments[0].start == pytest.approx(0.0)
+    assert segments[0].end == pytest.approx(1.4)
+    assert "Yes." in segments[0].text and "Absolutely" in segments[0].text
+
+
+def test_fragments_are_never_merged_across_speakers():
+    """Merging across a speaker change would destroy the interruption boundary."""
+    payload = {
+        "language_code": "ta",
+        "words": [
+            word("Yes.", 0.0, 0.4, "neil"),
+            word("No.", 0.6, 1.0, "lilly"),
+        ],
+    }
+    segments = asr.words_to_segments(payload)
+
+    assert len(segments) == 2
+    assert segments[0].speaker == "neil"
+    assert segments[1].speaker == "lilly"
+
+
+def test_merged_segments_keep_dense_ordered_ids():
+    payload = {
+        "language_code": "ta",
+        "words": [
+            word("Yes.", 0.0, 0.3),
+            word("Right.", 0.5, 0.9),
+            word("Now the next point entirely.", 2.5, 5.0),
+        ],
+    }
+    segments = asr.words_to_segments(payload)
+    assert [s.id for s in segments] == list(range(len(segments)))
+
+
+# --- translation: short lines must stay short --------------------------------
+
+
+def test_short_utterances_are_marked_terse():
+    """A two-word reply has no slack, so it is exempt from budget filling."""
+    short = Segment(id=0, start=0.0, end=1.2, speaker="s", text="Yes indeed")
+    assert translate.is_terse(short)
+
+
+def test_long_sentences_are_not_terse():
+    long_line = Segment(
+        id=0, start=0.0, end=8.0, speaker="s",
+        text="The government announced a major decision about the new policy today",
+    )
+    assert not translate.is_terse(long_line)
+
+
+def test_a_wordy_but_brief_segment_is_still_terse():
+    # Short in time, so there is no room to pad regardless of word count.
+    rushed = Segment(id=0, start=0.0, end=1.5, speaker="s", text="one two three four five six")
+    assert translate.is_terse(rushed)

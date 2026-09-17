@@ -12,6 +12,14 @@ CONTEXT_SIZE = 2          # preceding segments sent for context, not re-translat
 OVERRUN_RATIO = 1.35      # past this the segment gets one shortening retry
 UNDERRUN_RATIO = 0.70     # below this it gets one lengthening retry
 
+# Short utterances are exempt from all of the "fill the slot" machinery. A two
+# word reply has no slack to fill, and asking for a fuller rendering makes the
+# model borrow from the surrounding context - which comes back as four or five
+# words that then have to be sped up 1.5x to fit. Brevity is the correct
+# translation there, not a shortfall to be corrected.
+TERSE_SECONDS = 2.0
+TERSE_WORDS = 5
+
 # A line far under its budget is the root cause of a dub that stops early:
 # no amount of slowing or pause-widening can honestly fill a slot the
 # translation simply has too few words for. Fixing it here is better than
@@ -26,6 +34,14 @@ class TranslationError(RuntimeError):
     pass
 
 
+def is_terse(segment) -> bool:
+    """A segment with no slack: too short, or too few words, to pad."""
+    return (
+        segment.duration <= TERSE_SECONDS
+        or len(segment.text.split()) <= TERSE_WORDS
+    )
+
+
 def char_budget(seconds: float, target_language: str) -> int:
     rate = CHARS_PER_SECOND.get(target_language, 15.0)
     return max(20, int(seconds * rate))
@@ -36,8 +52,10 @@ SYSTEM_PROMPT = """You translate live news broadcasts for dubbing.
 Rules:
 - Translate from {source} into {target}. Output natural spoken {target}, the way a news anchor would say it, not literal written translation.
 - Keep every proper noun intact: politicians, parties, places, organisations. Use the spelling that {target} news outlets use.
-- The translation is read aloud over the original video, so each line must FILL its time slot without overflowing it. Every segment gives a `budget` in characters. Aim close to that budget - roughly 85-100% of it.
-- Too short is as wrong as too long. If a literal translation would come out far under budget, render it the fuller way a news anchor would actually say it: keep the natural connectives and qualifiers rather than clipping to a headline. Never pad with invented facts.
+- Translate ONLY the words in that segment. `context` is there so pronouns, names and terminology stay consistent - never fold its content into the segment you are translating, and never finish a neighbouring sentence on the speaker's behalf.
+- The translation is read aloud over the original video, so each line must fit its time slot. Every segment gives a `budget` in characters.
+- Segments marked `"terse": true` are short utterances - a name, a reply, an interjection, a fragment. Match the original's brevity exactly. Two spoken words become two or three, never five. Do NOT expand them toward the budget; for these the budget is a ceiling, not a target.
+- For every other segment, aim near the budget - roughly 85-100%. If a literal translation lands far under it, render it the fuller way a news anchor would say it, keeping natural connectives rather than clipping to a headline. Never pad with invented facts.
 - Preserve the speaker's tone: a question stays a question, an interruption stays clipped.
 - Never merge or split segments. Return exactly one translation per requested id.
 - If a segment is already in {target}, return it cleaned up rather than re-translating.
@@ -118,6 +136,8 @@ def translate_segments(
                     "speaker": _speaker_label(speakers, s.speaker),
                     "seconds": round(s.duration, 2),
                     "budget": char_budget(s.duration, target_language),
+                    "terse": is_terse(s),
+                    "source_words": len(s.text.split()),
                     "text": s.text,
                 }
                 for s in batch
@@ -143,7 +163,9 @@ def translate_segments(
         shortfalls = [
             s
             for s in batch
-            if s.translated and len(s.translated) < budgets[s.id] * UNDERRUN_RATIO
+            if s.translated
+            and not is_terse(s)
+            and len(s.translated) < budgets[s.id] * UNDERRUN_RATIO
         ]
         if shortfalls:
             try:
