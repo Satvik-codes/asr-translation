@@ -32,13 +32,12 @@ function Stat({
 }
 
 export default function MetricsPanel({ job }: Props) {
-  const { metrics, usage } = job
-  const totalCost = usage.stt_cost + usage.tts_cost + usage.translate_cost
+  const { metrics } = job
   const worst = metrics.max_drift ?? 0
 
   return (
     <section className="card shrink-0 p-3">
-      <h3 className="text-sm font-semibold">Quality &amp; cost</h3>
+      <h3 className="text-sm font-semibold">Quality</h3>
       <p className="mb-3 mt-1 text-xs text-[var(--color-muted)]">
         Every line is cut to fit its speaker&rsquo;s turn. &ldquo;Trimmed&rdquo; is
         speech that could not be fitted even at the fastest allowed rate.
@@ -64,19 +63,6 @@ export default function MetricsPanel({ job }: Props) {
           value={`${(metrics.wall_time ?? 0).toFixed(0)}s`}
           hint={job.duration ? `for ${job.duration.toFixed(0)}s of video` : undefined}
         />
-        <Stat label="Total cost" value={`$${totalCost.toFixed(3)}`} />
-        <Stat
-          label="Voiceover"
-          value={`$${usage.tts_cost.toFixed(3)}`}
-          hint={`${usage.tts_characters.toLocaleString()} chars`}
-        />
-        <Stat
-          label="Transcribe + translate"
-          value={`$${(usage.stt_cost + usage.translate_cost).toFixed(3)}`}
-          hint={`${(
-            usage.translate_input_tokens + usage.translate_output_tokens
-          ).toLocaleString()} tokens`}
-        />
       </div>
 
       {job.separation_degraded && (
@@ -86,7 +72,7 @@ export default function MetricsPanel({ job }: Props) {
         </p>
       )}
 
-      <div className="mt-4 flex flex-wrap gap-2">
+      <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
         <a
           href={mediaUrl(job.id, 'dubbed')}
           download={`dubbed-${job.filename}`}
