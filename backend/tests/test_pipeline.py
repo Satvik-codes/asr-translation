@@ -262,7 +262,7 @@ def test_assemble_clips_start_and_end_at_speaker_timestamps(tmp_path, monkeypatc
     monkeypatch.setattr(assemble, "bed_path", lambda job: tmp_path / "no_bed.wav")
 
     # TTS must start exactly at seg.start, and finish at the speaker's end or
-    # just inside the tail allowance - never before, and never running away.
+    # just inside the 150ms tail allowance - never before, never running away.
     segments = [
         Segment(id=0, start=2.0, end=5.0, speaker="s", text="a", translated="a", slot_end=5.0)
     ]
@@ -275,8 +275,8 @@ def test_assemble_clips_start_and_end_at_speaker_timestamps(tmp_path, monkeypatc
     # Silent before the speaker starts, audible through their turn.
     assert np.max(np.abs(track[:start_sample])) < 0.01
     assert np.max(np.abs(track[start_sample : int(5.0 * rate)])) > 0.05
-    # Finishes no earlier than 5.0s and no later than the 0.4s tail allowance.
-    assert np.max(np.abs(track[int(5.45 * rate) :])) < 0.01
+    # Finishes no earlier than 5.0s and no later than the 0.15s tail allowance.
+    assert np.max(np.abs(track[int(5.20 * rate) :])) < 0.01
     assert segments[0].ends_early == pytest.approx(0.0, abs=0.05)
 
 

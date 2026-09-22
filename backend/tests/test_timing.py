@@ -257,7 +257,7 @@ def test_dub_ends_at_or_just_past_the_original_line(clips):
     assert end is not None
     # Never before 5.0s; never more than the tail allowance past it.
     assert end >= int(round(5.0 * SAMPLE_RATE)) - SAMPLE_RATE * 0.02
-    assert end <= int(round(5.4 * SAMPLE_RATE)) + SAMPLE_RATE * 0.02
+    assert end <= int(round(5.15 * SAMPLE_RATE)) + SAMPLE_RATE * 0.02
     assert segments[0].ends_early == pytest.approx(0.0, abs=0.05)
     assert segments[0].drift == pytest.approx(0.0, abs=0.01)
 
@@ -441,7 +441,7 @@ def test_short_dub_runs_to_the_end_of_the_speakers_turn(clips):
         f"dub ends at {end / SAMPLE_RATE:.2f}s but the speaker talks to 6.0s"
     )
     # May use the tail allowance, but never reaches the next speaker at 8.0s.
-    assert end < int(SAMPLE_RATE * 6.45)
+    assert end < int(SAMPLE_RATE * 6.20)
 
 
 def test_unchanged_segments_are_not_re_rendered_at_all(tmp_path, monkeypatch):
@@ -507,7 +507,7 @@ def test_progress_reaches_every_segment(tmp_path, monkeypatch):
 
 # --- never finish before the speaker does ------------------------------------
 
-TAIL = 0.4
+TAIL = 0.15
 
 
 def test_target_aims_just_past_the_speakers_end():
@@ -515,15 +515,15 @@ def test_target_aims_just_past_the_speakers_end():
     slot = Slot(start=0.0, preferred_end=4.0, hard_end=10.0)
     plan = plan_fit(4.0, slot, MAX_UP, MIN_DOWN, TAIL)
 
-    assert plan.target == pytest.approx(4.4)
+    assert plan.target == pytest.approx(4.15)
 
 
 def test_tail_allowance_never_crosses_the_next_speaker():
     """The hard boundary outranks the tail: an interruption still cuts clean."""
-    slot = Slot(start=0.0, preferred_end=4.0, hard_end=4.1)
+    slot = Slot(start=0.0, preferred_end=4.0, hard_end=4.05)
     plan = plan_fit(4.0, slot, MAX_UP, MIN_DOWN, TAIL)
 
-    assert plan.target <= 4.1
+    assert plan.target <= 4.05
 
 
 def test_a_clip_well_under_its_slot_is_slowed_not_padded():

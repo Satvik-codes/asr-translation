@@ -36,10 +36,13 @@ class Settings(BaseSettings):
     # that it is machine-made. Lines therefore aim to land just past the
     # original's end rather than exactly on it, and the leftover is absorbed by
     # slowing the voice rather than by trailing silence.
-    tail_pad: float = 0.40
+    tail_pad: float = 0.15
     # Past this much shortfall a line is re-translated once for a fuller
-    # rendering, because no amount of slowing can honestly fill it.
-    ends_early_retry: float = 0.50
+    # rendering, because no amount of slowing can honestly fill it. Kept well
+    # below the tail allowance: with only 150ms of slack there is little room to
+    # absorb a shortfall, so it is better to fix the words than to discover the
+    # gap at assembly.
+    ends_early_retry: float = 0.25
 
     # Applied at synthesis so the voice itself speaks faster, which sounds
     # better than stretching the rendered audio. atempo covers the remainder.
