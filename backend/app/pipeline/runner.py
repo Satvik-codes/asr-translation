@@ -220,7 +220,22 @@ def _run_job_locked(job_id: str, only: list[str] | None) -> Job:
         # Everything above is cheap and reversible. Everything below spends
         # money on TTS and bakes a voice into the render, so this is the right
         # place to stop and let the user check who is who.
-        if job.confirm_speakers and not job.speakers_confirmed and should_run("translate"):
+        #
+        # Unless there is nothing left to ask. One speaker with a voice already
+        # pinned to them means the only decision the confirmation screen exists
+        # to collect has been made on the upload form - gender no longer matters
+        # once the voice itself is chosen, so stopping would just be a click.
+        nothing_to_confirm = (
+            len(job.speakers) == 1
+            and bool(job.preferred_voices)
+            and bool(job.preferred_voices[0])
+        )
+        if (
+            job.confirm_speakers
+            and not job.speakers_confirmed
+            and not nothing_to_confirm
+            and should_run("translate")
+        ):
             job.status = "awaiting_speakers"
             save_job(job)
             _emit(job, "job", status="awaiting_speakers")

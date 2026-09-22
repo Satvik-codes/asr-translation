@@ -617,3 +617,33 @@ def test_a_wordy_but_brief_segment_is_still_terse():
     # Short in time, so there is no room to pad regardless of word count.
     rushed = Segment(id=0, start=0.0, end=1.5, speaker="s", text="one two three four five six")
     assert translate.is_terse(rushed)
+
+
+# --- the confirmation gate knows when there is nothing left to ask -----------
+
+
+def _gate_would_stop(speaker_count: int, preferred: list[str], confirm: bool) -> bool:
+    """Mirror of the runner's gate condition, so the rule can be tested alone."""
+    nothing_to_confirm = (
+        speaker_count == 1 and bool(preferred) and bool(preferred[0])
+    )
+    return confirm and not nothing_to_confirm
+
+
+def test_gate_is_skipped_for_a_lone_speaker_with_a_chosen_voice():
+    """The only question the screen asks has already been answered on upload."""
+    assert not _gate_would_stop(1, ["voice_a"], confirm=True)
+
+
+def test_gate_still_stops_a_lone_speaker_with_no_voice_chosen():
+    assert _gate_would_stop(1, [], confirm=True)
+    assert _gate_would_stop(1, [""], confirm=True)
+
+
+def test_gate_still_stops_when_other_speakers_remain_unassigned():
+    """One pinned voice says nothing about the second and third speakers."""
+    assert _gate_would_stop(3, ["voice_a"], confirm=True)
+
+
+def test_gate_stays_off_when_the_user_unticked_it():
+    assert not _gate_would_stop(3, [], confirm=False)

@@ -1,12 +1,14 @@
 import { useRef, useState } from 'react'
 import { createJob } from '../api/client'
+import HistoryBar from './HistoryBar'
 import VoiceBrowser from './VoiceBrowser'
 
 interface Props {
   onCreated: (jobId: string) => void
+  onOpen: (jobId: string) => void
 }
 
-export default function UploadPanel({ onCreated }: Props) {
+export default function UploadPanel({ onCreated, onOpen }: Props) {
   const [file, setFile] = useState<File | null>(null)
   const [language, setLanguage] = useState<'hi' | 'en'>('hi')
   const [speakers, setSpeakers] = useState('')
@@ -158,6 +160,10 @@ export default function UploadPanel({ onCreated }: Props) {
       >
         {busy ? 'Uploading…' : 'Start dubbing'}
       </button>
+
+      <div className="mt-10">
+        <HistoryBar variant="grid" onOpen={onOpen} />
+      </div>
     </div>
   )
 }

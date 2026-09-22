@@ -14,6 +14,19 @@ export async function createJob(form: FormData): Promise<{ id: string }> {
   return json(await fetch(`${BASE}/jobs`, { method: 'POST', body: form }))
 }
 
+export interface JobSummary {
+  id: string
+  filename: string
+  status: Job['status']
+  created_at: string
+  target_language: 'hi' | 'en'
+}
+
+/** Used to reconcile browser history against the jobs the backend still holds. */
+export async function getJobs(): Promise<JobSummary[]> {
+  return json(await fetch(`${BASE}/jobs`))
+}
+
 export async function getJob(id: string): Promise<Job> {
   return json(await fetch(`${BASE}/jobs/${id}`))
 }

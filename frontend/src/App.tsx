@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import ConfirmSpeakers from './components/ConfirmSpeakers'
+import HistoryBar from './components/HistoryBar'
 import DualPlayer from './components/DualPlayer'
 import MetricsPanel from './components/MetricsPanel'
 import ProcessingStepper from './components/ProcessingStepper'
@@ -8,6 +9,7 @@ import SpeakerTimeline from './components/SpeakerTimeline'
 import TranscriptTable from './components/TranscriptTable'
 import UploadPanel from './components/UploadPanel'
 import { STAGE_LABELS } from './api/types'
+import { captureThumbnail, remember } from './history'
 import { useJob } from './hooks/useJob'
 import { useSyncedPlayers } from './hooks/useSyncedPlayers'
 
@@ -30,6 +32,22 @@ export default function App() {
     if (jobId) setActiveTrack('dubbed')
   }, [jobId, setActiveTrack])
 
+  // Keep this browser's history current. The thumbnail is grabbed from the
+  // original video once it has decoded a frame; until then the entry is still
+  // recorded, just without a preview.
+  const originalVideo = players.originalRef.current
+  useEffect(() => {
+    if (!job || job.status === 'queued') return
+    const grab = () =>
+      remember(job, originalVideo ? captureThumbnail(originalVideo) : null)
+
+    grab()
+    // One retry after the element has had time to decode, for the common case
+    // where the job lands before the video is ready.
+    const timer = window.setTimeout(grab, 1500)
+    return () => window.clearTimeout(timer)
+  }, [job, originalVideo])
+
   const playSample = useCallback(
     (start: number, end: number) => {
       players.setActiveTrack('original')
@@ -47,7 +65,7 @@ export default function App() {
   if (!jobId) {
     return (
       <div className="h-screen overflow-y-auto">
-        <UploadPanel onCreated={setJobId} />
+        <UploadPanel onCreated={setJobId} onOpen={setJobId} />
       </div>
     )
   }
@@ -106,7 +124,8 @@ export default function App() {
 
   return (
     <Shell onReset={() => setJobId(null)} title={job.filename} status={job.status}>
-      <div className="grid h-full min-h-0 gap-3 xl:grid-cols-[minmax(0,1fr)_24rem]">
+      <div className="flex h-full min-h-0 flex-col gap-3">
+      <div className="grid min-h-0 flex-1 gap-3 xl:grid-cols-[minmax(0,1fr)_24rem]">
         <div className="flex min-h-0 flex-col gap-3">
           <DualPlayer job={job} players={players} busy={busy} stageLabel={stageLabel} />
           <SpeakerTimeline
@@ -134,6 +153,11 @@ export default function App() {
           />
           <MetricsPanel job={job} />
         </aside>
+      </div>
+
+      {/* Full width under the columns, so a long history scrolls sideways
+          without squeezing the players or the transcript. */}
+      <HistoryBar variant="strip" currentJobId={job.id} onOpen={setJobId} />
       </div>
     </Shell>
   )

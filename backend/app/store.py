@@ -81,7 +81,7 @@ def list_jobs() -> list[dict]:
     if not DATA_DIR.exists():
         return []
     out = []
-    for d in sorted(DATA_DIR.iterdir(), reverse=True):
+    for d in DATA_DIR.iterdir():
         job = load_job(d.name) if d.is_dir() else None
         if job:
             out.append(
@@ -93,6 +93,9 @@ def list_jobs() -> list[dict]:
                     "target_language": job.target_language,
                 }
             )
+    # Newest first. Directory names are random hex, so sorting by those - which
+    # is what this did - put jobs in an arbitrary order that merely looked sorted.
+    out.sort(key=lambda j: j["created_at"], reverse=True)
     return out
 
 
