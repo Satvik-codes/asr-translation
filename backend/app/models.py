@@ -14,8 +14,11 @@ STAGES: list[str] = [
     "separate",
     "transcribe",
     "profile",
-    "translate",
+    # Voices are chosen before translation so the character budget can be
+    # calibrated against the rate that voice has actually been measured at.
+    # Assignment depends only on the speakers, never on the translated text.
     "assign",
+    "translate",
     "synthesize",
     "assemble",
     "mux",
@@ -61,6 +64,10 @@ class Segment(BaseModel):
     speed: float | None = None
     atempo: float | None = None
     drift: float | None = None
+    # How far before the original speaker stopped this line's audio stops.
+    # Zero is the goal; anything positive is a dub that ends while the lips are
+    # still moving, which is the most obvious way a dub gives itself away.
+    ends_early: float | None = None
 
     @property
     def duration(self) -> float:
@@ -120,6 +127,8 @@ class Metrics(BaseModel):
     max_drift: float | None = None
     segments_over_speed: int = 0
     segments_total: int = 0
+    max_ends_early: float | None = None
+    segments_ending_early: int = 0
     wall_time: float | None = None
 
 

@@ -42,8 +42,22 @@ def is_terse(segment) -> bool:
     )
 
 
-def char_budget(seconds: float, target_language: str) -> int:
-    rate = CHARS_PER_SECOND.get(target_language, 15.0)
+def char_budget(
+    seconds: float, target_language: str, voice_id: str | None = None
+) -> int:
+    """Characters that will fill `seconds` of speech.
+
+    Prefers the rate this voice has actually been measured at; the constants are
+    only a seed for a voice we have never rendered. Budgeting against a guess is
+    what made every line come back systematically short for a fast voice.
+    """
+    rate = None
+    if voice_id:
+        from .. import preferences
+
+        rate = preferences.speaking_rate(voice_id, target_language)
+    if not rate:
+        rate = CHARS_PER_SECOND.get(target_language, 15.0)
     return max(20, int(seconds * rate))
 
 
@@ -55,7 +69,8 @@ Rules:
 - Translate ONLY the words in that segment. `context` is there so pronouns, names and terminology stay consistent - never fold its content into the segment you are translating, and never finish a neighbouring sentence on the speaker's behalf.
 - The translation is read aloud over the original video, so each line must fit its time slot. Every segment gives a `budget` in characters.
 - Segments marked `"terse": true` are short utterances - a name, a reply, an interjection, a fragment. Match the original's brevity exactly. Two spoken words become two or three, never five. Do NOT expand them toward the budget; for these the budget is a ceiling, not a target.
-- For every other segment, aim near the budget - roughly 85-100%. If a literal translation lands far under it, render it the fuller way a news anchor would say it, keeping natural connectives rather than clipping to a headline. Never pad with invented facts.
+- For every other segment, aim to USE the budget - about 95-105% of it. Landing short is worse than landing slightly long: the dub then stops while the speaker is still visibly talking, which is the most obvious way a dub gives itself away. Overshooting slightly is barely noticeable.
+- When a literal translation lands under budget, render it the fuller way a news anchor would say it - keep the natural connectives, qualifiers and honorifics rather than clipping to a headline. Never pad with invented facts, and never carry content over from another segment.
 - Preserve the speaker's tone: a question stays a question, an interruption stays clipped.
 - Never merge or split segments. Return exactly one translation per requested id.
 - If a segment is already in {target}, return it cleaned up rather than re-translating.
@@ -70,6 +85,11 @@ def _client():
     from openai import OpenAI
 
     return OpenAI(api_key=settings.openai_api_key, timeout=settings.request_timeout)
+
+
+def _voice_for(speakers: list[Speaker], speaker_id: str) -> str | None:
+    match = next((s for s in speakers if s.id == speaker_id), None)
+    return match.voice_id if match else None
 
 
 def _speaker_label(speakers: list[Speaker], speaker_id: str) -> str:
@@ -135,7 +155,9 @@ def translate_segments(
                     "id": s.id,
                     "speaker": _speaker_label(speakers, s.speaker),
                     "seconds": round(s.duration, 2),
-                    "budget": char_budget(s.duration, target_language),
+                    "budget": char_budget(
+                        s.duration, target_language, _voice_for(speakers, s.speaker)
+                    ),
                     "terse": is_terse(s),
                     "source_words": len(s.text.split()),
                     "text": s.text,
@@ -159,7 +181,10 @@ def translate_segments(
             seg.translated = by_id.get(seg.id, seg.translated or "")
 
         # One retry for anything that came back far too long to fit its slot.
-        budgets = {s.id: char_budget(s.duration, target_language) for s in batch}
+        budgets = {
+            s.id: char_budget(s.duration, target_language, _voice_for(speakers, s.speaker))
+            for s in batch
+        }
         shortfalls = [
             s
             for s in batch
@@ -233,7 +258,9 @@ def translate_segments(
                 "segments": [
                     {
                         "id": s.id,
-                        "budget": char_budget(s.duration, target_language),
+                        "budget": char_budget(
+                        s.duration, target_language, _voice_for(speakers, s.speaker)
+                    ),
                         "current": s.translated,
                         "original": s.text,
                     }
@@ -261,5 +288,83 @@ def translate_segments(
                 # A failed shortening pass is not fatal - assemble.py will speed
                 # the clip up instead and flag the drift.
                 pass
+
+    return usage
+
+
+def lengthen_segments(
+    segments: list[Segment],
+    speakers: list[Speaker],
+    source_language: str | None,
+    target_language: str,
+) -> dict:
+    """Ask for a fuller rendering of lines that rendered too short to fill their slot.
+
+    Called after synthesis, once the real durations are known rather than
+    estimated. Slowing the voice closes most of the gap, but a line with far too
+    few words cannot be stretched into its slot without sounding dragged out -
+    the honest fix there is more words, not slower ones.
+
+    Terse lines are never sent here: a speaker taking three seconds over two
+    words is speaking slowly, and the dub should match by slowing down.
+    """
+    if not segments:
+        return {"input": 0, "output": 0}
+
+    client = _client()
+    settings = get_settings()
+    usage = {"input": 0, "output": 0}
+
+    source = LANGUAGE_NAMES.get(source_language or "", source_language or "the source language")
+    target = LANGUAGE_NAMES.get(target_language, target_language)
+    system = SYSTEM_PROMPT.format(source=source, target=target)
+
+    payload = {
+        "instruction": (
+            "Each of these translations renders too short for the time the speaker "
+            "takes, so the dubbed voice stops while they are still visibly talking. "
+            "Rewrite each one longer, close to its budget, in the fuller phrasing a "
+            "news anchor would use - keep the connectives, qualifiers and honorifics "
+            "a literal translation drops. Keep the meaning and every proper noun "
+            "exactly. Do not invent facts, and do not borrow content from any other "
+            "segment."
+        ),
+        "segments": [
+            {
+                "id": s.id,
+                "budget": char_budget(
+                    s.duration, target_language, _voice_for(speakers, s.speaker)
+                ),
+                "seconds": round(s.duration, 2),
+                "short_by_seconds": round(s.ends_early or 0.0, 2),
+                "current": s.translated,
+                "original": s.text,
+            }
+            for s in segments
+        ],
+    }
+
+    try:
+        result = _call(
+            client,
+            settings.openai_model,
+            [
+                {"role": "system", "content": system},
+                {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
+            ],
+            usage,
+        )
+    except TranslationError:
+        # Not fatal: the line keeps its current translation and assembly slows
+        # the voice as far as it can instead.
+        return usage
+
+    fuller = {int(t["id"]): (t.get("text") or "").strip() for t in result.get("translations", [])}
+    for segment in segments:
+        candidate = fuller.get(segment.id)
+        # Only take it if it is genuinely longer - the model sometimes returns
+        # the same line back, and replacing it would cost a re-render for nothing.
+        if candidate and len(candidate) > len(segment.translated or ""):
+            segment.translated = candidate
 
     return usage

@@ -65,6 +65,7 @@ export default function TranscriptTable({
           const speaker = job.speakers.find((s) => s.id === segment.speaker)
           const active = segment.id === activeId
           const trimmed = (segment.drift ?? 0) > 0.2
+          const early = segment.ends_early ?? 0
           const speed = segment.atempo ?? 1
 
           return (
@@ -126,6 +127,14 @@ export default function TranscriptTable({
                 <div className="mt-1 flex flex-wrap gap-2 text-[11px]">
                   {segment.edited && (
                     <span className="text-[var(--color-accent)]">edited</span>
+                  )}
+                  {early > 0.15 && (
+                    <span
+                      className="text-[var(--color-bad)]"
+                      title="The dub stops while the speaker is still talking"
+                    >
+                      ends {early.toFixed(2)}s early
+                    </span>
                   )}
                   {trimmed && (
                     <span

@@ -85,6 +85,33 @@ def _recost(job: Job) -> None:
     )
 
 
+def _record_speaking_rates(job: Job) -> None:
+    """Learn how fast each voice actually speaks, for the next job's budgets.
+
+    Aggregated per voice rather than written per render: the budget only needs
+    to be roughly right, and one file write per job beats one per line.
+    """
+    totals: dict[str, list[float]] = {}
+    voices_by_speaker = {s.id: s.voice_id for s in job.speakers}
+
+    for segment in job.segments:
+        voice_id = voices_by_speaker.get(segment.speaker)
+        text = (segment.translated or "").strip()
+        # A clip that was sped up or slowed reflects that rate, not the voice's
+        # natural one, so only untouched renders are measured.
+        if not voice_id or not text or not segment.tts_duration:
+            continue
+        if abs((segment.speed or 1.0) - 1.0) > 0.005:
+            continue
+        chars, seconds = totals.setdefault(voice_id, [0.0, 0.0])
+        totals[voice_id] = [chars + len(text), seconds + segment.tts_duration]
+
+    for voice_id, (chars, seconds) in totals.items():
+        preferences.record_speaking_rate(
+            voice_id, job.target_language, int(chars), seconds
+        )
+
+
 def source_path(job: Job) -> Path:
     suffix = Path(job.filename).suffix or ".mp4"
     return path_for(job.id, "source" + suffix)
@@ -199,15 +226,6 @@ def _run_job_locked(job_id: str, only: list[str] | None) -> Job:
             _emit(job, "job", status="awaiting_speakers")
             return job
 
-        if should_run("translate"):
-            with _stage(job, "translate") as stage:
-                used = translate.translate_segments(
-                    job.segments, job.speakers, job.source_language, job.target_language
-                )
-                job.usage.translate_input_tokens += used["input"]
-                job.usage.translate_output_tokens += used["output"]
-                stage.message = f"{len(job.segments)} segments into {job.target_language}"
-
         if should_run("assign"):
             with _stage(job, "assign") as stage:
                 pinned = voices.apply_preferred_voices(job.speakers, job.preferred_voices)
@@ -218,6 +236,15 @@ def _run_job_locked(job_id: str, only: list[str] | None) -> Job:
                 )
                 if pinned:
                     stage.message += f" ({pinned} pre-selected)"
+
+        if should_run("translate"):
+            with _stage(job, "translate") as stage:
+                used = translate.translate_segments(
+                    job.segments, job.speakers, job.source_language, job.target_language
+                )
+                job.usage.translate_input_tokens += used["input"]
+                job.usage.translate_output_tokens += used["output"]
+                stage.message = f"{len(job.segments)} segments into {job.target_language}"
 
         if should_run("synthesize"):
             with _stage(job, "synthesize") as stage:
@@ -251,18 +278,52 @@ def _run_job_locked(job_id: str, only: list[str] | None) -> Job:
                     on_progress=progress,
                 )
                 job.usage.tts_characters += characters
+                _record_speaking_rates(job)
                 stage.message = f"{characters} characters synthesized"
 
         if should_run("assemble"):
             with _stage(job, "assemble") as stage:
                 bed = bed_path(job.id)
+                background = bed if bed.exists() else None
                 job.metrics = assemble.assemble(
                     job.id, job.segments, job.duration or 0.0, dub,
-                    background=bed if bed.exists() else None,
+                    background=background,
                 )
+
+                # Only now are the real durations known. Any line still stopping
+                # well before its speaker did has too few words to stretch into
+                # the slot, so it goes back for a fuller rendering once and is
+                # re-rendered. The TTS cache means only those lines are paid for.
+                short = [
+                    seg
+                    for seg in job.segments
+                    if (seg.ends_early or 0.0) > settings.ends_early_retry
+                    and not translate.is_terse(seg)
+                ]
+                if short:
+                    used = translate.lengthen_segments(
+                        short, job.speakers, job.source_language, job.target_language
+                    )
+                    job.usage.translate_input_tokens += used["input"]
+                    job.usage.translate_output_tokens += used["output"]
+
+                    job.usage.tts_characters += tts.synthesize_all(
+                        job.id,
+                        job.segments,
+                        job.speakers,
+                        job.duration or 0.0,
+                        settings.tts_model_final,
+                    )
+                    _record_speaking_rates(job)
+                    job.metrics = assemble.assemble(
+                        job.id, job.segments, job.duration or 0.0, dub,
+                        background=background,
+                    )
+
                 stage.message = (
                     f"max truncation {job.metrics.max_drift:.2f}s, "
-                    f"{job.metrics.segments_over_speed} sped up"
+                    f"{job.metrics.segments_over_speed} sped up, "
+                    f"{job.metrics.segments_ending_early} ending early"
                 )
 
         if should_run("mux"):

@@ -102,9 +102,15 @@ def synthesize(
             http.close()
 
 
-def target_seconds(slot) -> float:
-    """The window synthesis should aim at: the original speaker's own turn."""
-    return slot.preferred if slot.preferred > 0 else slot.hard
+def target_seconds(slot, tail_pad: float = 0.0) -> float:
+    """The window synthesis should aim at.
+
+    The same target assembly uses, including the tail allowance, so the render
+    arrives near the right length instead of being corrected twice.
+    """
+    if slot.preferred <= 0:
+        return slot.hard
+    return min(slot.preferred + tail_pad, slot.hard)
 
 
 def _cached(meta_path: Path, dest: Path, fingerprint: str) -> dict | None:
@@ -172,7 +178,7 @@ def synthesize_all(
             continue
 
         pending.append(
-            (seg, speaker, target_seconds(slots[index]), dest, meta_path, fingerprint)
+            (seg, speaker, target_seconds(slots[index], settings.tail_pad), dest, meta_path, fingerprint)
         )
 
     if on_progress:
@@ -192,11 +198,19 @@ def synthesize_all(
         used = len(seg.translated.strip())
         speed = 1.0
 
-        # Overshooting its own turn is the common case translating into a
-        # longer language; nudge the voice faster before atempo has to.
-        if target > 0 and duration / target > 1.05:
-            speed = min(duration / target, settings.tts_speed_max)
-            if speed > 1.005:
+        # Correct the rate in whichever direction it is wrong. Asking the voice
+        # itself to speak slower or faster sounds far better than stretching
+        # finished audio, and a short line used to be padded with silence
+        # instead - which is what made the dub stop while the speaker was still
+        # talking.
+        if target > 0:
+            ratio = duration / target
+            if ratio > 1.05:
+                speed = min(ratio, settings.tts_speed_max)
+            elif ratio < 0.95:
+                speed = max(ratio, settings.tts_speed_min)
+
+            if abs(speed - 1.0) > 0.005:
                 duration = synthesize(
                     seg.translated.strip(), speaker.voice_id, model, speed, dest, client
                 )

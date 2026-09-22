@@ -237,8 +237,13 @@ def test_back_to_back_turns_do_not_overlap(clips):
         assert segment.start + (segment.tts_duration or 0) <= boundary + 1e-3
 
 
-def test_dub_ends_where_the_original_line_ended(clips):
-    """A line that fits should finish on the original's end, not drift past it."""
+def test_dub_ends_at_or_just_past_the_original_line(clips):
+    """A line must never finish before the speaker, and only just after.
+
+    The tail allowance means "land in the window [end, end + 0.4s]" rather than
+    exactly on the end - finishing early is the failure that matters, and aiming
+    dead on the end left no room for TTS variation.
+    """
     segments = [
         Segment(id=0, start=1.0, end=5.0, speaker="a", text="x", translated="x"),
         Segment(id=1, start=8.0, end=9.0, speaker="b", text="y", translated=""),
@@ -250,9 +255,10 @@ def test_dub_ends_where_the_original_line_ended(clips):
 
     end = last_sound(track)
     assert end is not None
-    # Speech stops at 5.0s, the original line's end, within a fade's width.
-    assert abs(end - int(round(5.0 * SAMPLE_RATE))) < SAMPLE_RATE * 0.02
-    assert segments[0].atempo > 1.0  # it was fitted, not truncated
+    # Never before 5.0s; never more than the tail allowance past it.
+    assert end >= int(round(5.0 * SAMPLE_RATE)) - SAMPLE_RATE * 0.02
+    assert end <= int(round(5.4 * SAMPLE_RATE)) + SAMPLE_RATE * 0.02
+    assert segments[0].ends_early == pytest.approx(0.0, abs=0.05)
     assert segments[0].drift == pytest.approx(0.0, abs=0.01)
 
 
@@ -317,14 +323,16 @@ def test_changing_one_speakers_voice_rerecords_only_their_lines(tmp_path, monkey
     ]
 
     tts.synthesize_all("job", segments, speakers, 8.0, "model")
-    assert sorted(rendered) == [0, 1, 2]  # first pass renders everything
+    # A line may be rendered twice - once at 1.0, once at a corrected speed -
+    # so the guarantee is about which lines were sent, not how many calls.
+    assert sorted(set(rendered)) == [0, 1, 2]
 
     # Speaker 2 switches voice; nobody else changes.
     rendered.clear()
     speakers[1].voice_id = "voice_b_new"
     tts.synthesize_all("job", segments, speakers, 8.0, "model")
 
-    assert rendered == [1], "expected only Speaker 2's line to be re-recorded"
+    assert set(rendered) == {1}, "expected only Speaker 2's line to be re-recorded"
 
 
 def test_editing_one_line_rerecords_only_that_line(tmp_path, monkeypatch):
@@ -354,7 +362,7 @@ def test_editing_one_line_rerecords_only_that_line(tmp_path, monkeypatch):
     segments[1].translated = "two, corrected"
     tts.synthesize_all("job", segments, speakers, 6.0, "model")
 
-    assert rendered == [1]
+    assert set(rendered) == {1}
 
 
 # --- short lines must still fill the original speaker's window --------------
@@ -432,8 +440,8 @@ def test_short_dub_runs_to_the_end_of_the_speakers_turn(clips):
     assert end > int(SAMPLE_RATE * 5.0), (
         f"dub ends at {end / SAMPLE_RATE:.2f}s but the speaker talks to 6.0s"
     )
-    # And it still must not cross into the next speaker.
-    assert end < int(SAMPLE_RATE * 6.05)
+    # May use the tail allowance, but never reaches the next speaker at 8.0s.
+    assert end < int(SAMPLE_RATE * 6.45)
 
 
 def test_unchanged_segments_are_not_re_rendered_at_all(tmp_path, monkeypatch):
@@ -462,7 +470,7 @@ def test_unchanged_segments_are_not_re_rendered_at_all(tmp_path, monkeypatch):
     speakers = [Speaker(id="a", label="Speaker 1", gender="male", voice_id="v1")]
 
     tts.synthesize_all("job", segments, speakers, 12.0, "model")
-    assert len(calls) == 6
+    assert sorted(set(calls)) == list(range(6))
 
     calls.clear()
     characters = tts.synthesize_all("job", segments, speakers, 12.0, "model")
@@ -495,3 +503,102 @@ def test_progress_reaches_every_segment(tmp_path, monkeypatch):
 
     assert seen, "no progress was reported"
     assert seen[-1] == (4, 4), f"progress ended at {seen[-1]}, expected (4, 4)"
+
+
+# --- never finish before the speaker does ------------------------------------
+
+TAIL = 0.4
+
+
+def test_target_aims_just_past_the_speakers_end():
+    """Landing dead on the end leaves no room for TTS variation."""
+    slot = Slot(start=0.0, preferred_end=4.0, hard_end=10.0)
+    plan = plan_fit(4.0, slot, MAX_UP, MIN_DOWN, TAIL)
+
+    assert plan.target == pytest.approx(4.4)
+
+
+def test_tail_allowance_never_crosses_the_next_speaker():
+    """The hard boundary outranks the tail: an interruption still cuts clean."""
+    slot = Slot(start=0.0, preferred_end=4.0, hard_end=4.1)
+    plan = plan_fit(4.0, slot, MAX_UP, MIN_DOWN, TAIL)
+
+    assert plan.target <= 4.1
+
+
+def test_a_clip_well_under_its_slot_is_slowed_not_padded():
+    slot = Slot(start=0.0, preferred_end=5.0, hard_end=9.0)
+    plan = plan_fit(3.0, slot, MAX_UP, 0.70, TAIL)
+
+    assert plan.tempo < 1.0
+    # 3s at 0.70 is ~4.3s, so slowing does most of the work rather than silence.
+    assert 3.0 / plan.tempo > 4.0
+
+
+def test_speech_end_ignores_trailing_silence():
+    """The question is when the voice stops talking, not when the file ends."""
+    clip = np.concatenate([tone(1.0), np.zeros(int(SAMPLE_RATE * 2.0), dtype=np.float32)])
+    assert assemble.speech_end(clip, SAMPLE_RATE) == pytest.approx(1.0, abs=0.03)
+
+
+def test_speech_end_of_pure_silence_is_zero():
+    assert assemble.speech_end(np.zeros(SAMPLE_RATE, dtype=np.float32), SAMPLE_RATE) == 0.0
+
+
+def test_a_line_that_fits_reports_no_early_ending(clips):
+    segments = [
+        Segment(id=0, start=0.0, end=4.0, speaker="a", text="x", translated="x"),
+        Segment(id=1, start=8.0, end=9.0, speaker="b", text="y", translated=""),
+    ]
+    # 4.2s of speech for a 4s line: lands just past the end, as intended.
+    sf.write(str(clips / "seg_0.wav"), tone(4.2), SAMPLE_RATE)
+
+    metrics = assemble.assemble("job", segments, 10.0, clips / "dub.wav")
+
+    assert segments[0].ends_early == pytest.approx(0.0, abs=0.05)
+    assert metrics.segments_ending_early == 0
+
+
+def test_a_line_too_short_to_stretch_is_reported_not_hidden(clips):
+    """Silence is the last resort, and when it is used it must be visible."""
+    segments = [
+        Segment(id=0, start=0.0, end=10.0, speaker="a", text="x", translated="x"),
+        Segment(id=1, start=14.0, end=15.0, speaker="b", text="y", translated=""),
+    ]
+    # 1s of speech for a 10s turn: unreachable even at the slow floor.
+    sf.write(str(clips / "seg_0.wav"), tone(1.0), SAMPLE_RATE)
+
+    metrics = assemble.assemble("job", segments, 16.0, clips / "dub.wav")
+
+    assert segments[0].ends_early > 5.0
+    assert metrics.segments_ending_early == 1
+    assert metrics.max_ends_early == pytest.approx(segments[0].ends_early, abs=0.01)
+
+
+def test_a_clip_with_no_pauses_still_reaches_further(clips):
+    """A continuous line has no breath to widen, so slowing has to carry it."""
+    segments = [
+        Segment(id=0, start=0.0, end=4.0, speaker="a", text="x", translated="x"),
+        Segment(id=1, start=8.0, end=9.0, speaker="b", text="y", translated=""),
+    ]
+    sf.write(str(clips / "seg_0.wav"), tone(3.0), SAMPLE_RATE)  # one unbroken tone
+
+    assemble.assemble("job", segments, 10.0, clips / "dub.wav")
+    track, _ = sf.read(str(clips / "dub.wav"), dtype="float32")
+
+    # Previously this stopped at 3.0s and left a second of dead air.
+    assert last_sound(track) > int(SAMPLE_RATE * 3.6)
+
+
+def test_interruption_still_cuts_exactly_despite_the_tail_allowance(clips):
+    segments = [
+        Segment(id=0, start=0.0, end=10.0, speaker="neil", text="a", translated="a"),
+        Segment(id=1, start=4.0, end=8.0, speaker="lilly", text="b", translated=""),
+    ]
+    sf.write(str(clips / "seg_0.wav"), tone(10.0), SAMPLE_RATE)
+
+    assemble.assemble("job", segments, 12.0, clips / "dub.wav")
+    track, _ = sf.read(str(clips / "dub.wav"), dtype="float32")
+
+    cut = int(round(4.0 * SAMPLE_RATE))
+    assert np.max(np.abs(track[cut:])) < 1e-3

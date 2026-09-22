@@ -30,7 +30,7 @@ OVER_SPEED_FLAG = 1.25
 # real breath worth widening, and no single one is stretched past the cap or it
 # reads as a dropout.
 MIN_PAUSE_MS = 70.0
-MAX_PAUSE_INSERT_MS = 900.0
+MAX_PAUSE_INSERT_MS = 1500.0
 
 
 def _to_mono(data: np.ndarray) -> np.ndarray:
@@ -126,6 +126,9 @@ def _fill_pauses(clip: np.ndarray, rate: int, target_samples: int) -> np.ndarray
 
     pauses = _internal_pauses(clip, rate)
     if not pauses:
+        # No breath to widen. The caller has already slowed the voice as far as
+        # it will go, so silence is all that is left - but it is the last
+        # resort, not the first, and the shortfall is reported either way.
         return np.concatenate([clip, np.zeros(deficit, dtype=np.float32)])
 
     total = sum(end - start for start, end in pauses)
@@ -154,6 +157,32 @@ def _fill_pauses(clip: np.ndarray, rate: int, target_samples: int) -> np.ndarray
     return filled
 
 
+def speech_end(clip: np.ndarray, rate: int) -> float:
+    """Seconds from the clip's start to its last audible sample.
+
+    Trailing silence does not count: the question this answers is when the
+    dubbed voice actually stops talking, which is what a viewer compares
+    against the speaker's lips.
+    """
+    if clip.size == 0:
+        return 0.0
+    window = max(1, int(rate * SILENCE_WINDOW_MS / 1000))
+    usable = (clip.size // window) * window
+    if usable < window:
+        return clip.size / rate
+
+    frames = clip[:usable].reshape(-1, window)
+    rms = np.sqrt(np.mean(frames.astype(np.float64) ** 2, axis=1))
+    peak = float(rms.max()) if rms.size else 0.0
+    if peak <= 0:
+        return 0.0
+
+    loud = np.flatnonzero(rms > peak * (10.0 ** (SILENCE_FLOOR_DB / 20.0)))
+    if loud.size == 0:
+        return 0.0
+    return min(clip.size, (int(loud[-1]) + 1) * window) / rate
+
+
 def _exact_length(clip: np.ndarray, samples: int) -> np.ndarray:
     """Force a clip to an exact sample count - pad with silence or cut."""
     if samples <= 0:
@@ -167,11 +196,12 @@ def _exact_length(clip: np.ndarray, samples: int) -> np.ndarray:
 
 def _fit_clip(
     src: Path, slot: Slot, tmpdir: Path, segment_id: int
-) -> tuple[np.ndarray, float, float]:
+) -> tuple[np.ndarray, float, float, float]:
     """Load, de-pad, tempo-fit and hard-bound one clip.
 
-    Returns the samples to lay down, the tempo applied and the seconds of speech
-    lost to the hard boundary.
+    Returns the samples to lay down, the tempo applied, the seconds of speech
+    lost to the hard boundary, and how far short of the original speaker's end
+    the audio stops.
     """
     settings = get_settings()
     clip = _to_mono(sf.read(str(src), dtype="float32", always_2d=False)[0])
@@ -182,6 +212,7 @@ def _fit_clip(
         slot,
         settings.max_tempo_up,
         settings.min_tempo_down,
+        settings.tail_pad,
     )
 
     if abs(plan.tempo - 1.0) > 0.005 and clip.size:
@@ -206,7 +237,13 @@ def _fit_clip(
     lost = plan.truncated + max(0.0, (clip.size - bounded) / SAMPLE_RATE) if clip.size > bounded else plan.truncated
 
     clip = _exact_length(clip, bounded)
-    return _edge_fade(clip, SAMPLE_RATE), plan.tempo, lost
+
+    # Measured against where the speaker actually stopped, not against the
+    # padded target - the tail allowance is headroom, not something to be short
+    # of.
+    early = max(0.0, slot.preferred - speech_end(clip, SAMPLE_RATE))
+
+    return _edge_fade(clip, SAMPLE_RATE), plan.tempo, lost, early
 
 
 def assemble(
@@ -234,6 +271,7 @@ def assemble(
 
     slots = compute_slots(segments, total_duration)
     losses: list[float] = []
+    early_counts: list[float] = []
     over_speed = 0
 
     with tempfile.TemporaryDirectory() as raw_tmp:
@@ -246,14 +284,18 @@ def assemble(
             if not (segment.translated or "").strip() or not src.exists():
                 segment.drift = 0.0
                 segment.atempo = 1.0
+                segment.ends_early = 0.0
                 continue
 
-            clip, tempo, lost = _fit_clip(src, slot, tmpdir, segment.id)
+            clip, tempo, lost, early = _fit_clip(src, slot, tmpdir, segment.id)
 
             segment.atempo = round(tempo, 4)
             segment.tts_duration = round(clip.size / SAMPLE_RATE, 4)
             segment.drift = round(lost, 4)
+            segment.ends_early = round(early, 4)
             losses.append(lost)
+            if early > 0.05:
+                early_counts.append(early)
             if tempo > OVER_SPEED_FLAG:
                 over_speed += 1
 
@@ -274,6 +316,8 @@ def assemble(
         max_drift=round(max(losses), 3) if losses else 0.0,
         segments_over_speed=over_speed,
         segments_total=len(segments),
+        max_ends_early=round(max(early_counts), 3) if early_counts else 0.0,
+        segments_ending_early=len(early_counts),
     )
 
 

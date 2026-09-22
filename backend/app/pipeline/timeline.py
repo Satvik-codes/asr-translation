@@ -84,6 +84,7 @@ def plan_fit(
     slot: Slot,
     max_tempo_up: float,
     min_tempo_down: float,
+    tail_pad: float = 0.0,
 ) -> FitPlan:
     """Work out how to make `clip_seconds` of speech occupy the slot.
 
@@ -91,7 +92,12 @@ def plan_fit(
     unreasonable speed-up, borrow following silence up to the hard boundary; only
     if that is still not enough do we speed to the cap and truncate the remainder.
     """
-    preferred = slot.preferred
+    # Aim a little past where the speaker stopped rather than exactly on it.
+    # Landing dead on the end leaves no room for the normal variation in a TTS
+    # render, and the failure is one-sided: finishing late is barely noticeable,
+    # finishing early is the thing that gives the dub away. The hard boundary at
+    # the next speaker still caps this absolutely.
+    preferred = min(slot.preferred + tail_pad, slot.hard) if slot.preferred > 0 else slot.preferred
     hard = slot.hard
 
     if clip_seconds <= 0 or hard <= 0:

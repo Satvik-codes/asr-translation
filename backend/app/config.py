@@ -30,12 +30,24 @@ class Settings(BaseSettings):
     # A dubbed line is fitted to the original speaker's window. These bound
     # how far the rate may move before it stops sounding like speech.
     max_tempo_up: float = 1.60
-    min_tempo_down: float = 0.78
+    min_tempo_down: float = 0.70
+
+    # A dub finishing before the speaker's lips stop is the most obvious tell
+    # that it is machine-made. Lines therefore aim to land just past the
+    # original's end rather than exactly on it, and the leftover is absorbed by
+    # slowing the voice rather than by trailing silence.
+    tail_pad: float = 0.40
+    # Past this much shortfall a line is re-translated once for a fuller
+    # rendering, because no amount of slowing can honestly fill it.
+    ends_early_retry: float = 0.50
 
     # Applied at synthesis so the voice itself speaks faster, which sounds
     # better than stretching the rendered audio. atempo covers the remainder.
     tts_speed_max: float = 1.15
-    tts_speed_min: float = 0.90
+    # ElevenLabs' documented floor. This was 0.90 and, worse, unused: synthesis
+    # only ever branched on speeding up, so a short line was padded with silence
+    # instead of simply being spoken more slowly.
+    tts_speed_min: float = 0.70
 
     # Demucs model + device for vocal separation. "auto" picks CUDA when free.
     demucs_model: str = "htdemucs"

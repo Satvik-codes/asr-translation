@@ -39,8 +39,10 @@ export default function MetricsPanel({ job }: Props) {
     <section className="card shrink-0 p-3">
       <h3 className="text-sm font-semibold">Quality</h3>
       <p className="mb-3 mt-1 text-xs text-[var(--color-muted)]">
-        Every line is cut to fit its speaker&rsquo;s turn. &ldquo;Trimmed&rdquo; is
-        speech that could not be fitted even at the fastest allowed rate.
+        Every line is fitted to its speaker&rsquo;s turn. &ldquo;Ends early&rdquo;
+        counts lines that stop while the speaker is still talking &mdash; the goal
+        is zero. &ldquo;Trimmed&rdquo; is speech that would not fit even at the
+        fastest allowed rate.
       </p>
 
       <div className="grid grid-cols-3 gap-2">
@@ -49,6 +51,16 @@ export default function MetricsPanel({ job }: Props) {
           value={`${worst.toFixed(2)}s`}
           tone={worst <= 0.2 ? 'good' : 'warn'}
           hint={`median ${(metrics.median_drift ?? 0).toFixed(2)}s`}
+        />
+        <Stat
+          label="Ends early"
+          value={`${metrics.segments_ending_early ?? 0}`}
+          tone={(metrics.segments_ending_early ?? 0) === 0 ? 'good' : 'warn'}
+          hint={
+            (metrics.segments_ending_early ?? 0) === 0
+              ? 'none stop before the speaker'
+              : `worst ${(metrics.max_ends_early ?? 0).toFixed(2)}s`
+          }
         />
         <Stat
           label="Sped-up lines"

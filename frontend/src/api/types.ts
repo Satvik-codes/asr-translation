@@ -24,6 +24,7 @@ export interface Segment {
   speed: number | null
   atempo: number | null
   drift: number | null
+  ends_early: number | null
 }
 
 export interface Speaker {
@@ -68,6 +69,8 @@ export interface Metrics {
   max_drift: number | null
   segments_over_speed: number
   segments_total: number
+  max_ends_early: number | null
+  segments_ending_early: number
   wall_time: number | null
 }
 

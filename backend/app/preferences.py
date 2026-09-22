@@ -22,14 +22,15 @@ def _path():
 def load() -> dict:
     path = _path()
     if not path.exists():
-        return {"favorites": [], "recent": {}}
+        return {"favorites": [], "recent": {}, "rates": {}}
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except json.JSONDecodeError:
-        return {"favorites": [], "recent": {}}
+        return {"favorites": [], "recent": {}, "rates": {}}
 
     data.setdefault("favorites", [])
     data.setdefault("recent", {})
+    data.setdefault("rates", {})
     return data
 
 
@@ -45,6 +46,42 @@ def set_favorite(voice_id: str, favorite: bool) -> dict:
     data["favorites"] = favorites
     save(data)
     return data
+
+
+def speaking_rate(voice_id: str, language: str) -> float | None:
+    """Characters per second this voice actually produced, if we have measured it.
+
+    The pipeline used to budget translations against a hardcoded guess. If a
+    voice runs faster than the guess, every line comes back short - so the guess
+    is only a seed now, replaced by measurement as soon as there is any.
+    """
+    entry = load()["rates"].get(f"{voice_id}:{language}")
+    return float(entry["chars_per_second"]) if entry else None
+
+
+def record_speaking_rate(voice_id: str, language: str, characters: int, seconds: float) -> None:
+    """Fold one render into the running average for this voice and language."""
+    if seconds <= 0 or characters <= 0:
+        return
+
+    data = load()
+    key = f"{voice_id}:{language}"
+    entry = data["rates"].get(key)
+    observed = characters / seconds
+
+    if entry:
+        # A rolling average over renders, so one unusual line cannot move the
+        # budget much but a genuine shift is picked up within a job or two.
+        count = int(entry.get("samples", 1)) + 1
+        previous = float(entry["chars_per_second"])
+        data["rates"][key] = {
+            "chars_per_second": round(previous + (observed - previous) / min(count, 20), 3),
+            "samples": count,
+        }
+    else:
+        data["rates"][key] = {"chars_per_second": round(observed, 3), "samples": 1}
+
+    save(data)
 
 
 def record_usage(voice_ids: list[str]) -> None:
