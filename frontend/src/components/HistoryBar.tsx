@@ -28,7 +28,19 @@ export default function HistoryBar({ variant, currentJobId, onOpen }: Props) {
   }, [currentJobId])
 
   if (!entries.length) {
-    if (variant === 'strip' || !checked) return null
+    // The strip still renders something: the shell reserves a sliver of the
+    // viewport for it, and an unexplained empty band is worse than a line
+    // saying what will appear there.
+    if (variant === 'strip') {
+      return (
+        <section className="card px-3 py-2.5">
+          <span className="text-xs text-[var(--color-muted)]">
+            Previous videos will be kept here, on this browser.
+          </span>
+        </section>
+      )
+    }
+    if (!checked) return null
     return (
       <section className="card p-6 text-center">
         <p className="text-sm text-[var(--color-muted)]">

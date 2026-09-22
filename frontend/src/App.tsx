@@ -123,15 +123,28 @@ export default function App() {
   }
 
   return (
-    <Shell onReset={() => setJobId(null)} title={job.filename} status={job.status}>
-      <div className="flex h-full min-h-0 flex-col gap-3">
-      <div className="grid min-h-0 flex-1 gap-3 xl:grid-cols-[minmax(0,1fr)_24rem]">
+    <Shell
+      onReset={() => setJobId(null)}
+      title={job.filename}
+      status={job.status}
+      footer={
+        <HistoryBar variant="strip" currentJobId={job.id} onOpen={setJobId} />
+      }
+    >
+      <div className="grid h-full min-h-0 gap-3 xl:grid-cols-[minmax(0,1fr)_24rem]">
         <div className="flex min-h-0 flex-col gap-3">
-          <DualPlayer job={job} players={players} busy={busy} stageLabel={stageLabel} />
-          <SpeakerTimeline
+          <DualPlayer
             job={job}
-            currentTime={players.currentTime}
-            onSeek={players.seek}
+            players={players}
+            busy={busy}
+            stageLabel={stageLabel}
+            timeline={
+              <SpeakerTimeline
+                job={job}
+                currentTime={players.currentTime}
+                onSeek={players.seek}
+              />
+            }
           />
           <div className="card min-h-0 shrink-0 p-3">
             <SpeakerPanel
@@ -154,28 +167,65 @@ export default function App() {
           <MetricsPanel job={job} />
         </aside>
       </div>
-
-      {/* Full width under the columns, so a long history scrolls sideways
-          without squeezing the players or the transcript. */}
-      <HistoryBar variant="strip" currentJobId={job.id} onOpen={setJobId} />
-      </div>
     </Shell>
   )
 }
+
+/**
+ * How much of the history strip shows without scrolling.
+ *
+ * Enough for its heading, so the strip is discoverable, but it stays out of the
+ * way: the players and transcript get the whole viewport, which is what they
+ * lost when the strip was inside it.
+ */
+const HISTORY_PEEK_PX = 46
 
 function Shell({
   children,
   onReset,
   title,
   status,
+  footer,
 }: {
   children: React.ReactNode
   onReset: () => void
   title?: string
   status?: string
+  footer?: React.ReactNode
 }) {
+  if (footer) {
+    return (
+      <div className="h-screen w-screen overflow-y-auto">
+        <div
+          className="flex flex-col"
+          style={{ height: `calc(100vh - ${HISTORY_PEEK_PX}px)` }}
+        >
+          <ShellHeader onReset={onReset} title={title} status={status} />
+          <main className="min-h-0 flex-1 overflow-hidden p-3">{children}</main>
+        </div>
+        <div className="px-3 pb-3">{footer}</div>
+      </div>
+    )
+  }
+
   return (
     <div className="flex h-screen w-screen flex-col overflow-hidden">
+      <ShellHeader onReset={onReset} title={title} status={status} />
+      <main className="min-h-0 flex-1 overflow-hidden p-3">{children}</main>
+    </div>
+  )
+}
+
+function ShellHeader({
+  onReset,
+  title,
+  status,
+}: {
+  onReset: () => void
+  title?: string
+  status?: string
+}) {
+  return (
       <header className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-[var(--color-line)] bg-[var(--color-surface)] px-4 py-2.5">
         <div className="min-w-0">
           <h1 className="text-base font-semibold tracking-tight">AI Video Dubbing</h1>
@@ -203,7 +253,5 @@ function Shell({
           </button>
         </div>
       </header>
-      <main className="min-h-0 flex-1 overflow-hidden p-3">{children}</main>
-    </div>
   )
 }
