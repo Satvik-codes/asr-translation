@@ -1,4 +1,4 @@
-# AI Video Dubbing POC
+# AI Video Dubbing
 
 Upload a multi-speaker news video in any Indian language. Each speaker is detected
 and diarized, their gender estimated from vocal pitch, the speech translated into
@@ -7,6 +7,12 @@ video — with the original audio muted.
 
 The review screen puts the original and dubbed video side by side on one transport,
 so you can A/B them frame-locked.
+
+## Demo
+
+[![Watch AI Video Dubbing Demo (Tamil to English)](docs/demo-preview.png)](docs/demo.mp4)
+
+> **[Watch the 49s Demo Video (`docs/demo.mp4`)](docs/demo.mp4)** — Side-by-side A/B playback of a live Tamil legislative broadcast dubbed into English, featuring synchronized dual-column transcripts (click any line to re-dub), a `Who speaks when` speaker timeline, per-speaker voice/gender controls, and timing quality metrics (`Early parts: 0.01s`, `Speedup lines: 0`).
 
 ## What it costs
 
